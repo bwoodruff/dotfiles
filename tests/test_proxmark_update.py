@@ -3,6 +3,7 @@
 from contextlib import ExitStack, nullcontext
 import importlib.machinery
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,120 @@ def elf(address=0x08004000, payload=b"firmware"):
                          2, 40, 1, address, 52, 0, 0, 52, 32, 1, 0, 0, 0)
     program = struct.pack("<IIIIIIII", 1, 84, address, address, len(payload), len(payload), 5, 4)
     return header + program + payload
+
+
+OLD_BWM = """[#] Battery / BWM
+[#]   Battery SoC......... 79 %
+[#]   Full charge cap..... 476 mAh (design 500)
+[#]   BWM fw version...... V1-12-g23bfa7b
+"""
+NEW_BWM = """[#] Battery
+[#]   Charge.............. 83 %  4.07 V  34.7 C  charge done
+[#]   Gauge............... 4070 mV, 0 mA, design 500 mAh, empty at 3300 mV
+[#] BWM
+[#]   Firmware............ V5 on ESP32-C2, link 1.5 Mbps, BLE off
+[#] Power
+[#]   Power save.......... on, auto-off on USB unplug
+"""
+
+
+def esp_image(keg, version="V5", *, chip=12):
+    resources = keg / "share/proxmark3/resources"
+    resources.mkdir(parents=True, exist_ok=True)
+    data = bytearray(256)
+    data[0] = 0xE9
+    struct.pack_into("<H", data, 12, chip)
+    struct.pack_into("<I", data, 32, 0xABCD5432)
+    data[48:48 + len(version)] = version.encode("ascii")
+    image = resources / updater.BWM_IMAGE
+    image.write_bytes(data)
+    image.with_name("proxmark5_ble_wifi_module.sha512.txt").write_text(
+        hashlib.sha512(data).hexdigest() + "  " + updater.BWM_IMAGE + "\n")
+    return image
+
+
+class BwmGuards(unittest.TestCase):
+    def test_old_and_new_status_and_absence_are_distinguished(self):
+        self.assertEqual(updater.parse_bwm_status(OLD_BWM),
+                         {"version": "V1-12-g23bfa7b", "soc": 79, "capacity": 500})
+        self.assertEqual(updater.parse_bwm_status(NEW_BWM),
+                         {"version": "V5", "soc": 83, "capacity": 500})
+        self.assertIsNone(updater.parse_bwm_status(VERSION))
+        unknown = NEW_BWM.replace("V5 on", "unknown on")
+        with patch.object(updater, "command", return_value=unknown) as command, \
+                patch.object(updater.time, "sleep"):
+            with self.assertRaisesRegex(updater.Stop, "does not respond"):
+                updater.probe_bwm("client", "usb")
+        self.assertEqual(command.call_count, 3)
+
+    def test_matching_newer_and_ambiguous_versions_never_trigger_a_downgrade(self):
+        for running, target in [("V5", "V5"), ("23bfa7b", "V1-12-g23bfa7b"), ("V6", "V5")]:
+            self.assertFalse(updater.bwm_needs_update(running, target))
+        self.assertTrue(updater.bwm_needs_update("V1-12-g23bfa7b", "V5"))
+        for running, target in [("custom", "V5"), ("V5-2-gaaaaaaa", "V5-2-gbbbbbbb"), ("V5-dirty", "V6")]:
+            with self.assertRaises(updater.Stop):
+                updater.bwm_needs_update(running, target)
+
+    def test_wrong_chip_bad_descriptor_and_checksum_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            keg = Path(temporary)
+            esp_image(keg, chip=5)
+            with self.assertRaisesRegex(updater.Stop, "ESP32-C2"):
+                updater.bwm_image(keg)
+            image = esp_image(keg)
+            data = bytearray(image.read_bytes())
+            data[32] ^= 1
+            image.write_bytes(data)
+            image.with_name("proxmark5_ble_wifi_module.sha512.txt").write_text(
+                hashlib.sha512(data).hexdigest() + "  " + updater.BWM_IMAGE)
+            with self.assertRaisesRegex(updater.Stop, "ESP32-C2"):
+                updater.bwm_image(keg)
+            esp_image(keg)
+            image.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(updater.Stop, "SHA-512"):
+                updater.bwm_image(keg)
+
+    def test_low_or_unknown_battery_is_recorded_without_blocking_usb_updates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            keg = Path(temporary)
+            esp_image(keg)
+            target = updater.bwm_image(keg)
+            for soc in (None, 1, 49):
+                with self.subTest(soc=soc):
+                    record = updater.prepare_bwm(target, {"version": "V5", "soc": soc, "capacity": 500}, keg, keg)
+                    self.assertEqual(record["battery_soc_before"], soc)
+                    self.assertEqual(updater.digest(keg / "bwm-target.bin"), target["sha256"])
+
+    def test_reconnect_waits_for_module_and_checks_identity_before_status(self):
+        device = updater.identify(VERSION)
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            stack.enter_context(patch.object(updater.time, "sleep"))
+            stack.enter_context(patch.object(updater, "usb_port", side_effect=[None, "new-usb", "new-usb"]))
+            stack.enter_context(patch.object(updater, "require_idle"))
+            command = stack.enter_context(patch.object(updater, "command", side_effect=[VERSION, OLD_BWM, VERSION, NEW_BWM]))
+            port, info = updater.verify_bwm_restart("client", "pm3", device, "V5", Path(temporary))
+            self.assertEqual((port, info["version"]), ("new-usb", "V5"))
+            self.assertEqual([c.args[2] for c in command.call_args_list],
+                             ["hw version", "hw status", "hw version", "hw status"])
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(updater.time, "sleep"), \
+                patch.object(updater, "usb_port", return_value="other-usb"), \
+                patch.object(updater, "require_idle"), \
+                patch.object(updater, "command", return_value=VERSION.replace("0x123456789ABC", "0xDEADBEEF")) as command:
+            with self.assertRaisesRegex(updater.Stop, "device changed"):
+                updater.verify_bwm_restart("client", "pm3", device, "V5", Path(temporary))
+            command.assert_called_once()
+
+    def test_failed_reconnect_is_bounded_and_never_restarts_or_reflashes(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(updater.time, "sleep"), \
+                patch.object(updater.time, "monotonic", side_effect=[0, 1, 100]), \
+                patch.object(updater, "usb_port", return_value="usb"), \
+                patch.object(updater, "require_idle"), \
+                patch.object(updater, "command", side_effect=[VERSION, OLD_BWM]) as command:
+            with self.assertRaisesRegex(updater.Stop, "could not be verified"):
+                updater.verify_bwm_restart("client", "pm3", updater.identify(VERSION), "V5", Path(temporary))
+            self.assertEqual([c.args[2] for c in command.call_args_list], ["hw version", "hw status"])
 
 
 class FirmwareGuards(unittest.TestCase):
@@ -160,9 +275,25 @@ class BackupRotation(unittest.TestCase):
             updater.rotate_backups(current, self.device)
         self.assertTrue(oldest.exists())
 
+    def test_corrupted_retained_bwm_image_prevents_removal(self):
+        oldest, previous, current = (self.backup(day) for day in (1, 2, 3))
+        image = previous / "bwm-target.bin"
+        image.write_bytes(b"module image")
+        manifest = updater.read_json(previous / "manifest.json")
+        manifest["bwm"] = {"target_sha256": updater.digest(image)}
+        (previous / "manifest.json").write_text(json.dumps(manifest))
+        image.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(updater.Stop, "BWM image failed its checksum"):
+            updater.rotate_backups(current, self.device)
+        self.assertTrue(oldest.exists())
+
 
 class TransactionGuards(unittest.TestCase):
     def setUp(self):
+        # Existing main-firmware transaction cases model a PM5 without a BWM.
+        module = patch.object(updater, "probe_bwm", return_value=None)
+        module.start()
+        self.addCleanup(module.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.home = Path(self.temporary.name)
@@ -192,6 +323,14 @@ class TransactionGuards(unittest.TestCase):
         self.assertEqual(calls, [["git", "ls-remote", updater.REPOSITORY, "HEAD"]])
         confirm.assert_not_called()
         snapshot.assert_not_called()
+
+    def test_rdv4_never_probes_or_updates_a_bwm(self):
+        self.device["model"] = "RDV4"
+        with patch.object(updater, "read_json", return_value=self.receipt), \
+                patch.object(updater, "run", return_value="a" * 40 + "\tHEAD\n"), \
+                patch.object(updater, "probe_bwm") as probe:
+            self.perform(True)
+        probe.assert_not_called()
 
     def test_rejects_generic_configuration_before_any_update(self):
         self.receipt["used_options"].append("--with-generic")
@@ -297,6 +436,167 @@ class TransactionGuards(unittest.TestCase):
 
     def test_failed_flash_keeps_new_client_and_repins_it(self):
         self.transaction_failure(True)
+
+
+class BwmTransactions(unittest.TestCase):
+    def exercise(self, *, check=False, client_upgrade=False, failed=False, current=False, soc=79, disconnected=False):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            prefix = root / "brew"
+            keg = prefix / "Cellar/proxmark3/HEAD-aaaaaaa"
+            next_keg = keg.with_name("HEAD-bbbbbbb")
+            receipt = {"used_options": ["--with-blueshark"],
+                       "source": {"spec": "head", "scm_revision": "a" * 40}}
+            next_receipt = dict(receipt, source={"spec": "head", "scm_revision": "b" * 40})
+            for path, record, target in [(keg, receipt, "V4" if client_upgrade else "V5"),
+                                         (next_keg, next_receipt, "V5")]:
+                esp_image(path, target)
+                (path / "INSTALL_RECEIPT.json").write_text(json.dumps(record))
+            esp_image(keg.with_name("HEAD-older"), "V1-12-g23bfa7b")
+            active = prefix / "opt/proxmark3"
+            active.parent.mkdir(parents=True)
+            active.symlink_to(keg)
+            image = root / "fullimage.elf"
+            image.write_bytes(elf())
+            device = updater.identify(VERSION)
+            calls, commands = [], []
+            flashed, uploaded = False, current
+
+            def run(args, **kwargs):
+                nonlocal flashed
+                calls.append([str(arg) for arg in args])
+                if "ls-remote" in args:
+                    return ("b" if client_upgrade else "a") * 40 + "\tHEAD\n"
+                if "upgrade" in args:
+                    active.unlink()
+                    active.symlink_to(next_keg)
+                if "--flash" in args:
+                    flashed = True
+                return ""
+
+            def command(client, port, text, timeout=90):
+                nonlocal uploaded
+                commands.append((text, timeout))
+                if text == "hw version":
+                    return VERSION
+                if text == "hw status":
+                    return NEW_BWM if uploaded else OLD_BWM.replace("79 %", str(soc) + " %" if soc is not None else "unknown")
+                if text.startswith("hw bwm upgrade "):
+                    uploaded = True
+                    if disconnected:
+                        error = updater.Stop("USB link dropped during reset")
+                        error.output = "start of OTA\n" + "progress\n" * 1000 + "resetting PM5\n"
+                        raise error
+                    return "BWM firmware uploaded; resetting the PM5 to re-sync the link..."
+                raise AssertionError("Unexpected device command: " + text)
+
+            def read_flash(client, port, destination, size):
+                memory = bytearray(size)
+                if flashed:
+                    memory[0x4000:0x4008] = b"firmware"
+                destination.write_bytes(memory)
+
+            def snapshot(*args):
+                return {"device": device}
+
+            stack.enter_context(patch.object(updater.Path, "home", return_value=root))
+            stack.enter_context(patch.object(updater, "run", side_effect=run))
+            stack.enter_context(patch.object(updater, "command", side_effect=command))
+            stack.enter_context(patch.object(updater, "read_flash", side_effect=read_flash))
+            stack.enter_context(patch.object(updater, "snapshot", side_effect=snapshot))
+            stack.enter_context(patch.object(updater, "require_idle"))
+            stack.enter_context(patch.object(updater, "usb_port", return_value="/dev/cu.usbmodemNEW"))
+            stack.enter_context(patch.object(updater.time, "sleep"))
+            stack.enter_context(patch.object(updater, "python315_recipe", return_value=nullcontext()))
+            stack.enter_context(patch.object(updater, "uninterrupted_flash", return_value=nullcontext()))
+            stack.enter_context(patch.object(updater, "cached_head", return_value=None))
+            build = stack.enter_context(patch.object(updater, "firmware_image", return_value=image))
+            confirm = stack.enter_context(patch.object(updater, "confirm"))
+            rotate = stack.enter_context(patch.object(updater, "rotate_backups"))
+            link = stack.enter_context(patch.object(updater, "link_client"))
+            if failed:
+                stack.enter_context(patch.object(updater, "verify_bwm_restart", side_effect=updater.Stop("unconfirmed BWM")))
+            error = None
+            try:
+                updater.perform(SimpleNamespace(check=check), "brew", prefix, "pm3", "/dev/cu.usbmodemOLD",
+                                keg, VERSION, device, {})
+            except updater.Stop as exc:
+                error = exc
+            manifests = list((root / "Applications/proxmark/backups").glob("*/manifest.json"))
+            record = json.loads(manifests[0].read_text()) if manifests else None
+            recovery = (manifests[0].parent / "bwm-before.bin").exists() if manifests else False
+            log = manifests[0].parent / "bwm-update.txt" if manifests else None
+            return {"calls": calls, "commands": commands, "error": error, "manifest": record,
+                    "recovery": recovery, "rotated": rotate.called, "built": build.called,
+                    "confirmed": confirm.called, "linked": link.called,
+                    "new_client": active.resolve() == next_keg.resolve(),
+                    "log": log.read_text() if log and log.exists() else ""}
+
+    def test_check_reports_bwm_only_update_without_installing_or_flashing(self):
+        result = self.exercise(check=True)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["commands"], [("hw status", 20)])
+        self.assertFalse(result["confirmed"])
+        self.assertIsNone(result["manifest"])
+        self.assertFalse(any("update" in call for call in result["calls"]))
+
+    def test_bwm_only_update_uses_native_pacing_without_reflashing_main(self):
+        result = self.exercise()
+        self.assertIsNone(result["error"])
+        self.assertFalse(result["built"])
+        self.assertFalse(any("--flash" in call for call in result["calls"]))
+        uploads = [(command, timeout) for command, timeout in result["commands"] if command.startswith("hw bwm upgrade ")]
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("--delay 20", uploads[0][0])
+        self.assertIsNone(uploads[0][1])
+        self.assertTrue(result["manifest"]["verified"])
+        self.assertTrue(result["manifest"]["bwm"]["verified"])
+        self.assertTrue(result["recovery"])
+        self.assertTrue(result["rotated"])
+
+    def test_new_client_bundled_image_is_selected_after_main_update(self):
+        result = self.exercise(client_upgrade=True)
+        self.assertIsNone(result["error"])
+        self.assertTrue(result["built"])
+        self.assertTrue(result["new_client"])
+        self.assertEqual(result["manifest"]["bwm"]["target_version"], "V5")
+        self.assertTrue(result["manifest"]["verified"])
+
+    def test_failed_bwm_keeps_verified_main_and_client_without_pruning(self):
+        result = self.exercise(client_upgrade=True, failed=True)
+        self.assertIsInstance(result["error"], updater.Stop)
+        self.assertTrue(result["manifest"]["main_verified"])
+        self.assertTrue(result["manifest"]["bwm"]["flash_started"])
+        self.assertFalse(result["manifest"]["bwm"]["verified"])
+        self.assertFalse(result["manifest"].get("verified", False))
+        self.assertTrue(result["new_client"])
+        self.assertFalse(result["linked"])
+        self.assertFalse(result["rotated"])
+        self.assertEqual(result["calls"][-1], ["brew", "pin", updater.FORMULA])
+
+    def test_current_bwm_is_not_reflashed(self):
+        result = self.exercise(current=True)
+        self.assertIsNone(result["error"])
+        self.assertFalse(result["confirmed"])
+        self.assertIsNone(result["manifest"])
+
+    def test_client_disconnect_after_upload_is_confirmed_without_another_upload(self):
+        result = self.exercise(disconnected=True)
+        self.assertIsNone(result["error"])
+        self.assertTrue(result["manifest"]["bwm"]["verified"])
+        self.assertTrue(result["log"].startswith("start of OTA\n"))
+        self.assertGreater(len(result["log"]), 6000)
+        self.assertEqual(sum(command.startswith("hw bwm upgrade ") for command, _ in result["commands"]), 1)
+
+    def test_usb_bwm_updates_accept_low_or_unknown_battery_without_extra_power_queries(self):
+        for soc in (1, None):
+            with self.subTest(soc=soc):
+                result = self.exercise(soc=soc)
+                self.assertIsNone(result["error"])
+                self.assertTrue(result["manifest"]["bwm"]["verified"])
+                self.assertEqual(result["manifest"]["bwm"]["battery_soc_before"], soc)
+                self.assertEqual(sum(command.startswith("hw bwm upgrade ") for command, _ in result["commands"]), 1)
+                self.assertFalse(any(command.startswith("hw bwm autooff") for command, _ in result["commands"]))
 
 
 if __name__ == "__main__":

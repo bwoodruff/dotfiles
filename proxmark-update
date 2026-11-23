@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Manually update one USB Proxmark and its matching Homebrew client."""
+"""Manually update one USB Proxmark, its Homebrew client and a detected PM5 BWM."""
 
 import argparse
 from contextlib import contextmanager
@@ -21,6 +21,7 @@ import time
 FORMULA = "rfidresearchgroup/proxmark3/proxmark3"
 REPOSITORY = "https://github.com/RfidResearchGroup/proxmark3.git"
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+BWM_IMAGE = "proxmark5_ble_wifi_module.bin"
 
 
 class Stop(Exception):
@@ -36,7 +37,9 @@ def run(args, *, timeout=90, env=None, cwd=None, allow_status=()):
         raise Stop(str(exc)) from exc
     output = ANSI.sub("", result.stdout)
     if result.returncode and result.returncode not in allow_status:
-        raise Stop("{} failed:\n{}".format(Path(str(args[0])).name, output[-6000:]))
+        error = Stop("{} failed:\n{}".format(Path(str(args[0])).name, output[-6000:]))
+        error.output = output  # Preserve the complete OTA transcript in its private log.
+        raise error
     return output
 
 
@@ -100,6 +103,182 @@ def matching_versions(output):
     def version(match):
         return (match.group(1).rsplit("/", 1)[-1].removesuffix("-suspect"), match.group(2))
     return bool(client and firmware and version(client) == version(firmware))
+
+
+def parse_bwm_status(output):
+    # Both the old combined Battery / BWM output and the newer separate sections.
+    lines = re.sub(r"^\s*\[#[^\]]*\]\s?", "", ANSI.sub("", output), flags=re.MULTILINE)
+    version = re.search(r"^\s*BWM fw version\.+\s+(\S+)", lines, re.MULTILINE)
+    if not version:
+        section = re.search(r"^BWM\s*\n((?:[ \t]+[^\n]*\n?)*)", lines, re.MULTILINE)
+        if section:
+            version = re.search(r"Firmware\.+\s+(\S+)", section.group(1))
+    running = version.group(1).rstrip(",") if version else None
+    if running in ("unknown", "n/a"):
+        running = None
+    battery = re.search(r"^\s*(?:Battery SoC|Charge)\.+\s+(\d+)\s*%", lines, re.MULTILINE)
+    capacity = re.search(r"(?:\(design\s+|\bdesign\s+)(\d+)\s*(?:mAh|\))", lines)
+    if not running and not re.search(r"^Battery(?: / BWM)?\s*$", lines, re.MULTILINE):
+        return None  # No responding module or battery detected; do not call OTA.
+    return {"version": running, "soc": int(battery.group(1)) if battery else None,
+            "capacity": int(capacity.group(1)) if capacity else None}
+
+
+def probe_bwm(client, port):
+    for attempt in range(3):
+        output = command(client, port, "hw status", timeout=20)
+        info = parse_bwm_status(output)
+        if info is None or info["version"]:
+            if info:
+                info["status_output"] = output
+            return info
+        if attempt < 2:
+            time.sleep(2)  # ESP boot/light-sleep wake may outlast its first query.
+    raise Stop("The BWM battery is detected but its firmware does not respond; "
+               "no automatic BWM update is possible. Check its connection and retry.")
+
+
+def bwm_image(keg):
+    image = keg / "share" / "proxmark3" / "resources" / BWM_IMAGE
+    data = image.read_bytes()
+    checksum = image.with_name("proxmark5_ble_wifi_module.sha512.txt").read_text().split()
+    if (len(checksum) != 2 or checksum[1].lstrip("*") != BWM_IMAGE
+            or not re.fullmatch(r"[0-9a-fA-F]{128}", checksum[0])
+            or hashlib.sha512(data).hexdigest() != checksum[0].lower()):
+        raise Stop("The bundled BWM image did not pass its SHA-512 check.")
+    if (len(data) < 0x50 or data[0] != 0xE9 or struct.unpack_from("<H", data, 12)[0] != 12
+            or struct.unpack_from("<I", data, 32)[0] != 0xABCD5432):
+        raise Stop("The bundled BWM firmware is not an ESP32-C2 application image.")
+    try:
+        version = data[0x30:0x50].split(b"\0", 1)[0].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise Stop("The BWM image has an invalid version descriptor.") from exc
+    if not re.fullmatch(r"[A-Za-z0-9.+_-]{1,31}", version):
+        raise Stop("The BWM image has an unrecognized version descriptor.")
+    return {"path": image, "version": version, "sha256": digest(image),
+            "sha512": checksum[0].lower()}
+
+
+def bwm_versions_match(running, target):
+    # Old ESP builds sometimes return only the hash from V1-12-g<hash>.
+    return running == target or bool(re.fullmatch(r"[0-9a-f]{7,40}", running)
+                                     and target.endswith("-g" + running))
+
+
+def bwm_needs_update(running, target):
+    if bwm_versions_match(running, target):
+        return False
+    def ordered(version):
+        match = re.fullmatch(r"[vV]?(\d+(?:\.\d+){0,3})(?:-(\d+)-g[0-9a-f]+)?", version)
+        if not match:
+            raise Stop("Cannot order BWM versions {!r} and {!r}; review the module "
+                       "instead of automatically replacing an unknown/custom build.".format(running, target))
+        release = tuple(map(int, match.group(1).split(".")))
+        return release + (0,) * (4 - len(release)) + (int(match.group(2) or 0),)
+    current, candidate = ordered(running), ordered(target)
+    if current == candidate:
+        raise Stop("BWM builds differ at the same version; refusing an ambiguous replacement.")
+    return current < candidate
+
+
+def prepare_bwm(target, current, keg, folder):
+    destination = folder / "bwm-target.bin"
+    shutil.copy2(target["path"], destination)
+    if current.get("status_output"):
+        (folder / "bwm-before-status.txt").write_text(current["status_output"])
+    record = {"before_version": current["version"], "target_version": target["version"],
+              "target_sha256": target["sha256"], "target_sha512": target["sha512"],
+              "battery_soc_before": current["soc"], "design_capacity_before": current["capacity"],
+              "flash_started": False, "verified": False}
+    # OTA exposes no flash readback. Preserve a verified, matching-version bundled
+    # image if retained kegs contain one; never describe it as an ESP flash dump.
+    for candidate in [keg] + sorted(keg.parent.glob("*")):
+        try:
+            previous = bwm_image(candidate)
+        except (OSError, Stop):
+            continue
+        if bwm_versions_match(current["version"], previous["version"]):
+            shutil.copy2(previous["path"], folder / "bwm-before.bin")
+            record["recovery_sha256"] = previous["sha256"]
+            record["recovery_version"] = previous["version"]
+            break
+    if "recovery_sha256" not in record:
+        print("No matching-version BWM recovery image in retained Homebrew kegs; "
+              "the processor backup does not contain the BWM's flash.", flush=True)
+    return record
+
+
+def verify_bwm_restart(client, wrapper, device, target, folder):
+    # Current upstream resets the PM5 after OTA to renegotiate the ESP UART baud.
+    # Older clients reset only the ESP; neither requires a manual power-cycle here.
+    time.sleep(3)
+    deadline = time.monotonic() + 90
+    last = "USB or BWM not ready"
+    while time.monotonic() < deadline:
+        port = usb_port(wrapper)
+        if port:
+            require_idle(port)
+            try:
+                after = command(client, port, "hw version", timeout=15)
+                identity = identify(after)
+            except Stop as exc:
+                last = str(exc)
+            else:
+                if identity != device:
+                    raise Stop("The USB device changed while the BWM rebooted; verification stopped.")
+                if not matching_versions(after):
+                    raise Stop("Client and main firmware no longer match after the BWM reboot.")
+                try:
+                    output = command(client, port, "hw status", timeout=20)
+                except Stop as exc:
+                    last = str(exc)
+                else:
+                    (folder / "bwm-after-status.txt").write_text(output)
+                    info = parse_bwm_status(output)
+                    if info and info["version"]:
+                        last = "BWM still reports " + info["version"]
+                        if bwm_versions_match(info["version"], target):
+                            return port, info
+        time.sleep(2)
+    raise Stop("BWM update could not be verified after reconnecting: {}. "
+               "Keep USB connected and review bwm-update.txt before retrying; "
+               "do not power-cycle during an erase.".format(last))
+
+
+def update_bwm(client, wrapper, port, device, folder, manifest):
+    record = manifest["bwm"]
+    require_idle(port)
+    identity = command(client, port, "hw version")
+    if identify(identity) != device or not matching_versions(identity):
+        raise Stop("Device identity or main firmware changed before the BWM update.")
+    current = probe_bwm(client, port)
+    if not current or current["version"] != record["before_version"]:
+        raise Stop("BWM changed or stopped responding before its update.")
+    (folder / "bwm-pre-upload-status.txt").write_text(current["status_output"])
+    image = folder / "bwm-target.bin"
+    if digest(image) != record["target_sha256"]:
+        raise Stop("The saved BWM update image changed; refusing to flash it.")
+    record["flash_started"] = True
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print("Updating BWM {} -> {}; keep top USB connected and BWM attached. "
+          "Erase may take 20–40 seconds; upload retries can take several minutes…".format(
+              current["version"], record["target_version"]), flush=True)
+    # The native client handles the 75 s BEGIN wait, 20 ms pacing, full-upload
+    # retries and lost finalize ACK. Do not kill it or add another retry/reset loop.
+    with uninterrupted_flash():
+        try:
+            log = command(client, port, "hw bwm upgrade --delay 20 -f " + json.dumps(str(image)), timeout=None)
+        except Stop as exc:
+            log = getattr(exc, "output", str(exc))  # Reset may drop the client; verify it.
+    (folder / "bwm-update.txt").write_text(log)
+    port, after = verify_bwm_restart(client, wrapper, device, record["target_version"], folder)
+    if (record["design_capacity_before"] is not None and after["capacity"] is not None
+            and record["design_capacity_before"] != after["capacity"]):
+        raise Stop("BWM version updated but the reported battery design capacity changed; review it.")
+    record.update({"verified": True, "after_version": after["version"]})
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print("BWM firmware verified: {}.".format(after["version"]), flush=True)
+    return port
 
 
 def load_segments(path, device):
@@ -215,7 +394,10 @@ def snapshot(prefix, keg, folder, device, output):
         "their opt/link records together, then restore matching device firmware. The raw main\n"
         "flash includes the bootloader: do not pass main-before.bin to a fullimage flasher.\n"
         "Original full recovery backups are under ~/Applications/proxmark/backups.\n"
-        "PM5 FPGA, external flash, factory EEPROM and BWM are outside this routine update.\n")
+        "PM5 FPGA, external flash and factory EEPROM are outside this routine update.\n"
+        "BWM updates save bwm-target.bin and, when available, bwm-before.bin: verified\n"
+        "bundled images, not a raw dump of ESP flash or its Wi-Fi/BLE settings.\n"
+        "Use a matching client and hw bwm upgrade over USB for BWM image recovery.\n")
     return manifest
 
 
@@ -247,6 +429,12 @@ def rotate_backups(folder, device):
             if (artifact.is_symlink() or not artifact.is_file()
                     or digest(artifact) != verified[keep].get(checksum)):
                 raise Stop("Backup checksum check failed: {}".format(artifact))
+        bwm = verified[keep].get("bwm", {})
+        for name, key in (("bwm-target.bin", "target_sha256"), ("bwm-before.bin", "recovery_sha256")):
+            if key in bwm:
+                artifact = keep / name
+                if artifact.is_symlink() or not artifact.is_file() or digest(artifact) != bwm[key]:
+                    raise Stop("Retained BWM image failed its checksum: {}".format(artifact))
     for older in previous[1:]:
         shutil.rmtree(older)
         print("Removed older update backup: {}".format(older))
@@ -386,12 +574,29 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
     matches = matching_versions(before)
     print("Connected: {}. Client: {}. Firmware: {}.".format(
         device["model"], keg.name, "matches client" if matches else "needs synchronization"))
-    if not upgrade and matches:
-        print("The client and main firmware are current. No update is needed.")
+    main_needed = upgrade or not matches
+    current_bwm = probe_bwm(keg / "bin" / "proxmark3", port) if device["model"] == "PM5" else None
+    bwm_pending = False
+    if current_bwm:
+        bundled = bwm_image(keg)
+        bwm_pending = bwm_needs_update(current_bwm["version"], bundled["version"])
+        print("BWM: running {}; installed client bundles {} ({}).".format(
+            current_bwm["version"], bundled["version"],
+            "update available" if bwm_pending else "keep installed module firmware"))
+        if upgrade:
+            print("The BWM target will be checked again against the updated client's bundled image.")
+    elif device["model"] == "PM5":
+        print("No responsive BWM detected; no module firmware will be written.")
+    if not main_needed and not bwm_pending:
+        print("The client/main firmware are current and no BWM update is needed.")
         return
-    print("Plan: {} the client and synchronize {} main firmware.".format(
-        "update" if upgrade else "keep", device["model"]))
-    print("Bootloader, FPGA and BWM firmware require a separate review when their updates are relevant.")
+    if main_needed:
+        print("Plan: {} the client and synchronize {} main firmware.".format(
+            "update" if upgrade else "keep", device["model"]))
+    else:
+        print("Plan: update the BWM only; keep the client and main firmware.")
+    print("A detected older BWM is updated from the selected client's bundled image. "
+          "Bootloader and FPGA updates remain separate.")
     if args.check:
         return
     confirm("Back up this setup and proceed with the update?")
@@ -429,46 +634,56 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
         client = active / "bin" / "proxmark3"
         run([client, "--incognito", "--version"], env=env)
         receipt = read_json(active / "INSTALL_RECEIPT.json")
-        if device["model"] == "PM5":
-            image = firmware_image(brew, prefix, receipt, state, env, folder)
-        else:
-            flags = receipt.get("used_options", [])
-            if "--with-blueshark" not in flags or any(flag in flags for flag in ("--with-generic", "--with-small")):
-                raise Stop("Updated client has an unexpected RDV4/Blueshark build configuration.")
-            image = folder / "fullimage.elf"
-            shutil.copy2(active / "share" / "proxmark3" / "firmware" / "fullimage.elf", image)
-        segments = load_segments(image, device)
-        manifest.update({"updated_client_keg": str(active), "source": receipt["source"],
-                         "fullimage_sha256": digest(image), "flash_started": False})
-        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        if device["model"] == "PM5":
-            confirm("Keep the PM5 connected through the top USB-C port by the yellow button. "
-                    "The BWM can stay attached. Ready to write the main firmware?")
-        else:
-            confirm("Keep this RDV4 connected by USB. Ready to write its main firmware?")
-        port = usb_port(wrapper)
-        if not port:
-            raise Stop("Reconnect the same Proxmark by USB and run the updater again.")
-        require_idle(port)
-        # The old client still identifies the old firmware, even after Homebrew upgrades.
-        again = identify(command(old_client, port, "hw version"))
-        if again != device:
-            raise Stop("The connected device changed; refusing to flash.")
-        flash_started = True
-        manifest["flash_started"] = True
-        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        print("Writing main firmware; keep USB connected…", flush=True)
-        with uninterrupted_flash():
-            log = run([client, "--incognito", "-p", port, "--flash", "--image", image], timeout=None)
-        (folder / "flash.txt").write_text(log)
-        port = None
-        for _ in range(20):
-            time.sleep(1)
+        manifest.update({"updated_client_keg": str(active), "source": receipt["source"]})
+        if current_bwm:
+            target = bwm_image(active)
+            if bwm_needs_update(current_bwm["version"], target["version"]):
+                manifest["bwm"] = prepare_bwm(target, current_bwm, keg, folder)
+                (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if main_needed:
+            if device["model"] == "PM5":
+                image = firmware_image(brew, prefix, receipt, state, env, folder)
+            else:
+                flags = receipt.get("used_options", [])
+                if "--with-blueshark" not in flags or any(flag in flags for flag in ("--with-generic", "--with-small")):
+                    raise Stop("Updated client has an unexpected RDV4/Blueshark build configuration.")
+                image = folder / "fullimage.elf"
+                shutil.copy2(active / "share" / "proxmark3" / "firmware" / "fullimage.elf", image)
+            segments = load_segments(image, device)
+            manifest.update({"updated_client_keg": str(active), "source": receipt["source"],
+                             "fullimage_sha256": digest(image), "flash_started": False})
+            (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            if device["model"] == "PM5":
+                confirm("Keep the PM5 connected through the top USB-C port by the yellow button. "
+                        "The BWM can stay attached. Ready to write the main firmware?")
+            else:
+                confirm("Keep this RDV4 connected by USB. Ready to write its main firmware?")
             port = usb_port(wrapper)
-            if port:
-                break
-        if not port:
-            raise Stop("The device did not return over USB after flashing.")
+            if not port:
+                raise Stop("Reconnect the same Proxmark by USB and run the updater again.")
+            require_idle(port)
+            # The old client still identifies the old firmware, even after Homebrew upgrades.
+            again = identify(command(old_client, port, "hw version"))
+            if again != device:
+                raise Stop("The connected device changed; refusing to flash.")
+            flash_started = True
+            manifest["flash_started"] = True
+            (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            print("Writing main firmware; keep USB connected…", flush=True)
+            with uninterrupted_flash():
+                log = run([client, "--incognito", "-p", port, "--flash", "--image", image], timeout=None)
+            (folder / "flash.txt").write_text(log)
+            port = None
+            for _ in range(20):
+                time.sleep(1)
+                port = usb_port(wrapper)
+                if port:
+                    break
+            if not port:
+                raise Stop("The device did not return over USB after flashing.")
+        else:
+            segments = [(0, (folder / "main-before.bin").read_bytes())]
+            require_idle(port)
         after = command(client, port, "hw version")
         if identify(after) != device or not matching_versions(after):
             raise Stop("Post-update device identity or firmware version did not match.")
@@ -478,11 +693,15 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
         boot_end = min(offset for offset, _ in segments)
         if (folder / "main-before.bin").read_bytes()[:boot_end] != (folder / "main-after.bin").read_bytes()[:boot_end]:
             raise Stop("Bootloader bytes changed unexpectedly; retain the recovery backup.")
-        manifest["verified"] = True
+        manifest["main_verified"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         print("Client and main firmware verified. Backup: {}".format(folder))
+        if manifest.get("bwm"):
+            port = update_bwm(client, wrapper, port, device, folder, manifest)
+        manifest["verified"] = True
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     except BaseException:
-        if host_changed and not flash_started:
+        if host_changed and not flash_started and not manifest.get("bwm", {}).get("flash_started"):
             try:
                 link_client(brew, keg, env)
                 run([old_client, "--incognito", "--version"], env=env)
@@ -490,9 +709,10 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
             except Stop:
                 print("Previous-client recovery needs review. Backup: {}".format(folder), file=sys.stderr)
                 raise
-        elif flash_started:
-            print("Kept the new client for firmware recovery. Backup and exact image: {}. "
-                  "Use boot mode if needed; do not restore only the old client.".format(folder), file=sys.stderr)
+        elif flash_started or manifest.get("bwm", {}).get("flash_started"):
+            print("Kept the matching client for firmware recovery. Backup, images and logs: {}. "
+                  "Do not restore only the old client. A failed BWM update must be reviewed "
+                  "separately; do not power-cycle during an erase.".format(folder), file=sys.stderr)
         raise
     finally:
         run([brew, "pin", FORMULA], env=env)
