@@ -83,18 +83,57 @@ def command(client, port, text, timeout=90):
 
 
 def identify(output):
-    models = set(re.findall(r"^\s*(?:Firmware|Device)\.+\s+(PM5|RDV4)\s*$",
+    models = set(re.findall(r"^\s*(?:Firmware|Device)\.+\s+(\S+)\s*$",
                             output, re.MULTILINE))
-    memory = re.search(r"Nonvolatile Program Memory Size:\s*(\d+)\s*KB", output)
-    unique = re.search(r"Processor Unique ID:\s*(0x[0-9A-Fa-f]+)", output)
-    if len(models) != 1 or not memory or not unique:
-        raise Stop("The installed client could not identify this device safely. "
-                   "Use a matching client to identify and back it up first; no updates were made.")
+    if len(models) != 1 or not models <= {"PM5", "RDV4"}:
+        raise Stop("The client could not identify a supported device safely; no updates were made.")
     model = models.pop()
+    memory = re.search(r"Nonvolatile Program Memory Size:\s*(\d+)\s*KB", output)
+    if model == "RDV4":
+        # AT91 hw version uses a different memory label and has no processor UID.
+        # Its factory-programmed external-flash ID is stable across firmware updates.
+        if not memory:
+            memory = re.search(r"Embedded flash memory\s+(\d+)K bytes", output)
+        unique = re.search(r"Unique ID \(be\)\.+\s*(0x[0-9A-Fa-f]{16})\b", output)
+    else:
+        unique = re.search(r"Processor Unique ID:\s*(0x[0-9A-Fa-f]+)", output)
+    if not memory or not unique or int(unique.group(1), 16) in (0, 0xFFFFFFFFFFFFFFFF):
+        raise Stop("The client could not read this device's memory size and unique identity safely; "
+                   "no updates were made.")
     size = int(memory.group(1)) * 1024
     if (model == "PM5" and size != 1024 * 1024) or (model == "RDV4" and size != 512 * 1024):
         raise Stop("Unrecognized processor memory size; no updates were made.")
     return {"model": model, "bytes": size, "id": unique.group(1).upper()}
+
+
+def device_version(client, port):
+    output = command(client, port, "hw version")
+    if re.search(r"^\s*(?:Firmware|Device)\.+\s+RDV4\s*$", output, re.MULTILINE):
+        output += "\n" + command(client, port, "hw status")
+    return output
+
+
+def select_backup_client(keg, port):
+    try:
+        output = device_version(keg / "bin/proxmark3", port)
+        return keg, output, identify(output)
+    except Stop as exc:
+        if "Capabilities structure version" not in str(exc):
+            raise
+    for candidate in sorted(keg.parent.iterdir(), reverse=True):
+        if candidate == keg or candidate.is_symlink() or not (candidate / "bin/proxmark3").is_file():
+            continue
+        try:
+            output = device_version(candidate / "bin/proxmark3", port)
+            device = identify(output)
+            if not matching_versions(output):
+                continue
+        except (OSError, Stop):
+            continue
+        print("Using retained matching client {} to identify and back up the old firmware.".format(candidate.name))
+        return candidate, output, device
+    raise Stop("No retained client matches this device's older protocol. "
+               "A matching client is needed to identify and back it up before updating.")
 
 
 def matching_versions(output):
@@ -358,8 +397,8 @@ def install_lock():
         lock.rmdir()
 
 
-def snapshot(prefix, keg, folder, device, output):
-    queue, kegs = [keg], set()
+def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
+    queue, kegs = [keg] + list(extra_kegs), set()
     while queue:
         current = queue.pop().resolve()
         if current in kegs:
@@ -530,7 +569,8 @@ def firmware_image(brew, prefix, receipt, state, env, folder):
     return destination
 
 
-def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
+def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg=None):
+    backup_keg = backup_keg or keg
     receipt = read_json(keg / "INSTALL_RECEIPT.json")
     if "--with-blueshark" not in receipt.get("used_options", []):
         raise Stop("This client was not built with Blueshark support; review its installation first.")
@@ -571,11 +611,11 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
                 or any(not isinstance(entry, dict) or entry.get("name") != FORMULA for entry in formulae)):
             raise Stop("Homebrew returned an unrecognized update report.")
         upgrade = bool(formulae)
-    matches = matching_versions(before)
+    matches = backup_keg == keg and matching_versions(before)
     print("Connected: {}. Client: {}. Firmware: {}.".format(
         device["model"], keg.name, "matches client" if matches else "needs synchronization"))
     main_needed = upgrade or not matches
-    current_bwm = probe_bwm(keg / "bin" / "proxmark3", port) if device["model"] == "PM5" else None
+    current_bwm = probe_bwm(backup_keg / "bin" / "proxmark3", port) if device["model"] == "PM5" else None
     bwm_pending = False
     if current_bwm:
         bundled = bwm_image(keg)
@@ -606,8 +646,14 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
     folder.mkdir(parents=True, mode=0o700)
     print("Recovery backup: {}".format(folder), flush=True)
     print("Backing up the client, runtime libraries and processor flash…", flush=True)
-    manifest = snapshot(prefix, keg, folder, device, before)
-    old_client = keg / "bin" / "proxmark3"
+    manifest = (snapshot(prefix, keg, folder, device, before, (backup_keg,))
+                if backup_keg != keg else snapshot(prefix, keg, folder, device, before))
+    manifest["backup_client_keg"] = str(backup_keg)
+    if backup_keg != keg:
+        with (folder / "RESTORE.txt").open("a") as instructions:
+            instructions.write("The original device firmware requires matching client " + str(backup_keg)
+                               + "; that client and its resolved runtime kegs are also archived.\n")
+    old_client = backup_keg / "bin" / "proxmark3"
     read_flash(old_client, port, folder / "main-before.bin", device["bytes"])
     read_flash(old_client, port, folder / "main-before-verify.bin", device["bytes"])
     if digest(folder / "main-before.bin") != digest(folder / "main-before-verify.bin"):
@@ -663,7 +709,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
                 raise Stop("Reconnect the same Proxmark by USB and run the updater again.")
             require_idle(port)
             # The old client still identifies the old firmware, even after Homebrew upgrades.
-            again = identify(command(old_client, port, "hw version"))
+            again = identify(device_version(old_client, port))
             if again != device:
                 raise Stop("The connected device changed; refusing to flash.")
             flash_started = True
@@ -684,7 +730,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env):
         else:
             segments = [(0, (folder / "main-before.bin").read_bytes())]
             require_idle(port)
-        after = command(client, port, "hw version")
+        after = device_version(client, port)
         if identify(after) != device or not matching_versions(after):
             raise Stop("Post-update device identity or firmware version did not match.")
         (folder / "after-version.txt").write_text(after)
@@ -744,10 +790,9 @@ def main(argv=None):
         print("No USB Proxmark is connected. Nothing was updated.")
         return 0
     require_idle(port)
-    before = command(keg / "bin" / "proxmark3", port, "hw version")
-    device = identify(before)
+    backup_keg, before, device = select_backup_client(keg, port)
     if args.check:
-        perform(args, brew, prefix, wrapper, port, keg, before, device, env)
+        perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg)
     else:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise Stop("Run this manually in Terminal; use --check for a read-only check.")
@@ -755,10 +800,10 @@ def main(argv=None):
             if keg_link.resolve() != keg or usb_port(wrapper) != port:
                 raise Stop("The client or USB device changed during startup; run this again.")
             require_idle(port)
-            before = command(keg / "bin" / "proxmark3", port, "hw version")
+            before = device_version(backup_keg / "bin" / "proxmark3", port)
             if identify(before) != device:
                 raise Stop("The connected device changed during startup; run this again.")
-            perform(args, brew, prefix, wrapper, port, keg, before, device, env)
+            perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg)
     return 0
 
 

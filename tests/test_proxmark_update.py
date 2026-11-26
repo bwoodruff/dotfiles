@@ -72,6 +72,145 @@ def esp_image(keg, version="V5", *, chip=12):
     return image
 
 
+RDV4_OLD = """ [ Client ]
+  Iceman/master/v4.21611-suspect 2026-04-14 10:19:30 389522379
+ [ Model ]
+  Device.................... RDV4
+  Firmware.................. RDV4
+ [ ARM ]
+  Bootrom.... Iceman/master/v4.19552-suspect 2024-11-22 12:15:19 a3319015f
+  OS......... Iceman/master/v4.21611-suspect 2026-04-14 10:19:30 389522379
+ [ Hardware ]
+  --= Embedded flash memory 512K bytes ( 82% used )
+"""
+RDV4_NEW = RDV4_OLD.replace("v4.21611", "v4.23346").replace("389522379", "123456789")
+RDV4_STATUS = """[#] Flash memory
+[#]   Init.................... ok
+[#]   Unique ID (be).......... 0x1234567890ABCDEF
+"""
+
+
+class Rdv4Compatibility(unittest.TestCase):
+    def test_real_at91_format_uses_stable_flash_identity_and_rejects_missing_or_invalid_id(self):
+        expected = {"model": "RDV4", "bytes": 512 * 1024, "id": "0X1234567890ABCDEF"}
+        self.assertEqual(updater.identify(RDV4_OLD + RDV4_STATUS), expected)
+        for text in [RDV4_OLD, RDV4_OLD.replace("512K", "256K") + RDV4_STATUS,
+                     RDV4_OLD.replace("Firmware.................. RDV4", "Firmware.................. GENERIC") + RDV4_STATUS,
+                     RDV4_OLD + RDV4_STATUS.replace("1234567890ABCDEF", "0000000000000000"),
+                     RDV4_OLD + RDV4_STATUS.replace("1234567890ABCDEF", "FFFFFFFFFFFFFFFF")]:
+            with self.subTest(text=text), self.assertRaises(updater.Stop):
+                updater.identify(text)
+
+    def test_protocol_mismatch_selects_retained_matching_client_without_relinking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keg = Path(directory) / "4.23346"
+            old = keg.with_name("4.21611")
+            for path in [keg, old]:
+                (path / "bin").mkdir(parents=True)
+                (path / "bin/proxmark3").touch()
+            def command(client, port, text, **kwargs):
+                if client == keg / "bin/proxmark3":
+                    raise updater.Stop("Capabilities structure version sent by Proxmark3: v7 != v11")
+                return RDV4_OLD if text == "hw version" else RDV4_STATUS
+            with patch.object(updater, "command", side_effect=command), patch.object(updater, "link_client") as link:
+                selected, output, device = updater.select_backup_client(keg, "usb")
+            self.assertEqual(selected, old)
+            self.assertTrue(updater.matching_versions(output))
+            self.assertEqual(device["model"], "RDV4")
+            link.assert_not_called()
+            with patch.object(updater, "command", side_effect=updater.Stop("USB disconnected")) as call:
+                with self.assertRaisesRegex(updater.Stop, "USB disconnected"):
+                    updater.select_backup_client(keg, "usb")
+            self.assertEqual(call.call_count, 1)
+            with patch.object(updater, "command", side_effect=lambda client, port, text:
+                    command(client, port, text).replace("OS......... Iceman/master/v4.21611", "OS......... Iceman/master/v4.19552")):
+                with self.assertRaisesRegex(updater.Stop, "No retained client matches"):
+                    updater.select_backup_client(keg, "usb")
+
+    def test_retained_client_backup_then_installed_current_image_and_same_device_verification(self):
+        for changed in [False, True]:
+            with self.subTest(changed_device=changed), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                root = Path(temporary).resolve()
+                prefix = root / "brew"
+                keg = prefix / "Cellar/proxmark3/4.23346"
+                old = keg.with_name("4.21611")
+                recipe = root / "proxmark3.rb"
+                recipe.write_text('url "https://example.com/tags/v4.23346.tar.gz"')
+                for path in [keg, old]:
+                    (path / "bin").mkdir(parents=True)
+                    (path / "bin/proxmark3").write_text("client fixture")
+                    (path / "INSTALL_RECEIPT.json").write_text(json.dumps({"used_options": ["--with-blueshark"],
+                        "source": {"spec": "stable", "path": str(recipe)}, "runtime_dependencies": []}))
+                active = prefix / "opt/proxmark3"
+                active.parent.mkdir(parents=True)
+                active.symlink_to(keg)
+                image = keg / "share/proxmark3/firmware/fullimage.elf"
+                image.parent.mkdir(parents=True)
+                image.write_bytes(elf(0x00102000))
+                before = RDV4_OLD + RDV4_STATUS
+                device = updater.identify(before)
+                flashed = False
+                calls, reads = [], []
+                def run(args, **kwargs):
+                    nonlocal flashed
+                    calls.append([str(arg) for arg in args])
+                    if "outdated" in args:
+                        return '{"formulae":[],"casks":[]}'
+                    if "--flash" in args:
+                        flashed = True
+                    return ""
+                def command(client, port, text, **kwargs):
+                    if text == "hw version":
+                        return RDV4_OLD if client == old / "bin/proxmark3" else RDV4_NEW
+                    if text == "hw status":
+                        return RDV4_STATUS.replace("1234567890ABCDEF", "FEDCBA0987654321") if changed and flashed else RDV4_STATUS
+                    raise AssertionError(text)
+                def read_flash(client, port, path, size):
+                    reads.append(client)
+                    memory = bytearray(size)
+                    if flashed:
+                        memory[0x2000:0x2008] = b"firmware"
+                    path.write_bytes(memory)
+                stack.enter_context(patch.object(updater.Path, "home", return_value=root))
+                stack.enter_context(patch.object(updater, "run", side_effect=run))
+                stack.enter_context(patch.object(updater, "command", side_effect=command))
+                stack.enter_context(patch.object(updater, "read_flash", side_effect=read_flash))
+                stack.enter_context(patch.object(updater, "confirm"))
+                stack.enter_context(patch.object(updater, "require_idle"))
+                stack.enter_context(patch.object(updater, "usb_port", return_value="usb"))
+                stack.enter_context(patch.object(updater.time, "sleep"))
+                stack.enter_context(patch.object(updater, "uninterrupted_flash", return_value=nullcontext()))
+                rotate = stack.enter_context(patch.object(updater, "rotate_backups"))
+                probe = stack.enter_context(patch.object(updater, "probe_bwm"))
+                error = None
+                try:
+                    updater.perform(SimpleNamespace(check=False), "brew", prefix, "pm3", "usb", keg, before, device, {}, old)
+                except updater.Stop as exc:
+                    error = exc
+                backups = list((root / "Applications/proxmark/backups").glob("*/manifest.json"))
+                self.assertEqual(len(backups), 1, str(error))
+                manifest = json.loads(backups[0].read_text())
+                with updater.tarfile.open(backups[0].parent / "client-and-runtime.tar.gz") as archive:
+                    archived = archive.getnames()
+                for path in [keg, old]:
+                    self.assertIn(str((path / "bin/proxmark3").relative_to(prefix)), archived)
+                self.assertEqual(reads[:2], [old / "bin/proxmark3"] * 2)
+                self.assertTrue(flashed)
+                self.assertFalse(any("upgrade" in call or "--unlock-bootloader" in call for call in calls))
+                self.assertEqual(calls[-1], ["brew", "pin", updater.FORMULA])
+                self.assertEqual(active.resolve(), keg)
+                probe.assert_not_called()
+                if changed:
+                    self.assertIsInstance(error, updater.Stop)
+                    self.assertFalse(manifest.get("verified", False))
+                    rotate.assert_not_called()
+                else:
+                    self.assertIsNone(error)
+                    self.assertTrue(manifest["verified"])
+                    self.assertEqual(reads[-1], keg / "bin/proxmark3")
+                    rotate.assert_called_once()
+
+
 class BwmGuards(unittest.TestCase):
     def test_old_and_new_status_and_absence_are_distinguished(self):
         self.assertEqual(updater.parse_bwm_status(OLD_BWM),
