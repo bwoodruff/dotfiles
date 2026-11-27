@@ -333,6 +333,10 @@ upgrade_packages() {
     case "$PLATFORM" in
         mac)
             if homebrew_available; then
+                # Alfred declares auto_updates; include it in both the existing
+                # upgrade count and brew upgrade, without opting in other casks.
+                local HOMEBREW_UPGRADE_GREEDY_CASKS="${HOMEBREW_UPGRADE_GREEDY_CASKS:+$HOMEBREW_UPGRADE_GREEDY_CASKS }alfred"
+                export HOMEBREW_UPGRADE_GREEDY_CASKS
                 if [ "${PROXMARK_PIN_FAILED:-0}" = "1" ]; then
                     print_error "Skipping Homebrew upgrades because Proxmark could not be pinned"
                     return 1

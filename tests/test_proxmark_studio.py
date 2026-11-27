@@ -26,7 +26,7 @@ class StudioInstaller(unittest.TestCase):
         self.state = self.folder / "state/release.json"
         self.image = b"verified release image"
         self.digest = hashlib.sha256(self.image).hexdigest()
-        self.metadata = {"tag_name": "v0.0.18", "draft": False, "prerelease": False,
+        self.metadata = {"tag_name": "v0.0.19", "draft": False, "prerelease": False,
                          "assets": [self.asset("arm64"), self.asset("x64")]}
         self.downloads = []
         self.commands = []
@@ -42,15 +42,15 @@ class StudioInstaller(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def asset(self, architecture):
-        name = "ProxmarkStudio-0.0.18-macos-{}.dmg".format(architecture)
-        return {"name": name, "browser_download_url": studio.REPOSITORY + "/releases/download/v0.0.18/" + name,
+        name = "ProxmarkStudio-0.0.19-macos-{}.dmg".format(architecture)
+        return {"name": name, "browser_download_url": studio.REPOSITORY + "/releases/download/v0.0.19/" + name,
                 "digest": "sha256:" + self.digest}
 
-    def bundle(self, path, version="0.0.17", payload="old application"):
+    def bundle(self, path, version="0.0.17", payload="old application", identifier=None):
         (path / "Contents/MacOS").mkdir(parents=True)
         (path / "Contents/MacOS/proxmark-studio").write_text(payload)
         (path / "Contents/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": studio.IDENTIFIER,
+            "CFBundleIdentifier": identifier or studio.IDENTIFIER,
             "CFBundleShortVersionString": version, "CFBundleExecutable": "proxmark-studio"}))
 
     def download(self, url, path):
@@ -62,7 +62,7 @@ class StudioInstaller(unittest.TestCase):
         if args[0] == "ditto":
             if self.fail_copy:
                 raise OSError("copy failed")
-            self.bundle(args[2], "9.9.9" if self.bad_bundle else "0.0.18", "new application")
+            self.bundle(args[2], "9.9.9" if self.bad_bundle else "0.0.19", "new application")
         if args[:2] == ("codesign", "--verify") and self.linker_only:
             return subprocess.CompletedProcess(args, 1, "", "unsealed bundle")
         if args[:2] == ("codesign", "-dv"):
@@ -96,7 +96,7 @@ class StudioInstaller(unittest.TestCase):
 
     def test_no_upgrade_still_installs_missing_app(self):
         self.assertTrue(self.update(no_upgrade=True).startswith("installed:"))
-        self.assertEqual(studio.app_info(self.app)["CFBundleShortVersionString"], "0.0.18")
+        self.assertEqual(studio.app_info(self.app)["CFBundleShortVersionString"], "0.0.19")
 
     def test_incomplete_adhoc_signature_is_sealed_before_installation(self):
         self.linker_only = True
@@ -112,6 +112,26 @@ class StudioInstaller(unittest.TestCase):
         self.assertIn("is current", self.update())
         self.assertEqual(len(self.downloads), 3)  # metadata twice; image only once
         self.assertTrue(set(command[0] for command in self.commands) <= {"hdiutil", "ditto", "xattr", "lipo", "codesign"})
+
+    def test_legacy_installation_migrates_to_current_identifier(self):
+        self.bundle(self.app, version="0.0.18", identifier=studio.LEGACY_IDENTIFIER)
+        self.assertTrue(self.update().startswith("updated:"))
+        self.assertEqual(studio.app_info(self.app)["CFBundleIdentifier"], studio.IDENTIFIER)
+        self.open_checks = iter([False])
+        self.assertIn("is current", self.update())
+
+    def test_downloaded_bundle_requires_current_identifier_and_exact_version(self):
+        self.bundle(self.app, version="0.0.19", identifier=studio.LEGACY_IDENTIFIER)
+        with self.assertRaisesRegex(ValueError, "expected.*found"):
+            studio.verify_bundle(self.app, "0.0.19", "arm64")
+        self.assertEqual(self.commands, [])
+
+    def test_foreign_existing_bundle_is_rejected_before_image_download(self):
+        self.bundle(self.app, identifier="com.example.other-app")
+        with self.assertRaisesRegex(ValueError, "existing application"):
+            self.update()
+        self.assertEqual(self.downloads, [studio.API])
+        self.assertFalse(self.state.exists())
 
     def test_newer_installed_release_is_not_downgraded(self):
         self.bundle(self.app, version="1.0.0")

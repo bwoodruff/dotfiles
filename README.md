@@ -57,7 +57,7 @@ The bootstrap script runs in phases for setup, tooling, configuration, and valid
   - GitHub CLI (`gh`)
   - GitHub Desktop
   - Proxmark Studio (macOS; installs and updates from tagged GitHub releases)
-  - Alfred (Homebrew cask when no existing install, or when `--force-brew` overrides a non-Homebrew copy)
+  - Alfred 6 (Homebrew cask; replaces a standalone copy and participates in weekly upgrades)
   - 1Password (desktop, **1Password for Safari** via `mas` + Mac App Store, CLI)
   - GPG
 - Sets up:
@@ -390,7 +390,7 @@ Notes:
 
 ### Alfred
 
-On macOS, **Alfred** is installed with **`brew install --cask alfred`** when no Alfred app is found under `/Applications`, or when **`--force-brew`** is set and your existing copy is not managed by Homebrew (see `install_alfred_macos` in `lib/apps.sh`). The script does not change Spotlight shortcuts or Alfred’s sync folder; **Next steps** points you at your **AlfredSync** folder in iCloud Drive and the usual Spotlight / Alfred hotkey setup.
+On macOS, **Alfred 6** is installed with **`brew install --cask alfred`**. An existing standalone copy is replaced using `--force` so Homebrew manages subsequent updates (see `install_alfred_macos` in `lib/apps.sh`). The normal Monday maintenance run includes Alfred in Homebrew's upgrade checks even though its cask declares automatic updates; other casks retain their existing upgrade policy. `--no-upgrade` skips migration of an existing copy and package upgrades, while still allowing installation when Alfred is missing. `--dry-run` previews the action without replacing the app. The script does not change Spotlight shortcuts or Alfred’s sync folder; **Next steps** points you at your **AlfredSync** folder in iCloud Drive and the usual Spotlight / Alfred hotkey setup.
 
 ### GPG
 

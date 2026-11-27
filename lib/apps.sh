@@ -150,7 +150,7 @@ install_or_update_proxmark_studio() {
 
 alfred_app_bundle_path() {
     local p=""
-    for p in /Applications/Alfred\ 5.app /Applications/Alfred\ 4.app /Applications/Alfred.app; do
+    for p in /Applications/Alfred\ 6.app /Applications/Alfred\ 5.app /Applications/Alfred\ 4.app /Applications/Alfred.app; do
         if dir_exists "$p"; then
             printf '%s\n' "$p"
             return 0
@@ -183,21 +183,27 @@ install_alfred_macos() {
         return 0
     fi
 
-    if [ -n "$existing" ] && [ "$FORCE_BREW" != "1" ]; then
-        print_skip "Alfred found at $existing (not managed by Homebrew); skipping brew install (use --force-brew to install the Homebrew cask)"
+    if [ -n "$existing" ] && [ "$UPGRADE_PACKAGES" != "1" ]; then
+        print_skip "Alfred found at $existing; Homebrew migration disabled by --no-upgrade"
         return 0
     fi
 
     local brew_args=(install --cask)
-    if [ "$FORCE_BREW" = "1" ] && [ -n "$existing" ]; then
+    if [ -n "$existing" ]; then
+        print_info "Replacing the standalone Alfred app with the Homebrew cask"
         brew_args+=(--force)
     fi
     brew_args+=(alfred)
 
     if spinner_run "Install Alfred via Homebrew cask" brew "${brew_args[@]}"; then
+        if [ "$DRY_RUN" = "1" ]; then
+            print_info "[dry-run] Would install Alfred via Homebrew cask"
+            return 0
+        fi
+
         existing="$(alfred_app_bundle_path || true)"
-        if [ -z "$existing" ]; then
-            print_error "Alfred cask install reported success but no Alfred.app was found in /Applications"
+        if [ -z "$existing" ] || ! alfred_managed_by_homebrew; then
+            print_error "Alfred cask install did not verify (Homebrew receipt and app bundle required)"
             mark_validated_fail
             return 1
         fi

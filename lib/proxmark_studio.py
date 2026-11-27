@@ -17,7 +17,8 @@ import tempfile
 REPOSITORY = "https://github.com/RfidResearchGroup/ProxmarkStudio"
 API = "https://api.github.com/repos/RfidResearchGroup/ProxmarkStudio/releases/latest"
 APP = Path("/Applications/Proxmark Studio.app")
-IDENTIFIER = "cn.forestweave.proxmarkstudio"
+IDENTIFIER = "com.rfidresearchgroup.proxmarkstudio"
+LEGACY_IDENTIFIER = "cn.forestweave.proxmarkstudio"
 
 
 def run(*args, check=True):
@@ -66,7 +67,10 @@ def running(app):
 def verify_bundle(app, version, architecture):
     info = app_info(app)
     if info.get("CFBundleIdentifier") != IDENTIFIER or info.get("CFBundleShortVersionString") != version:
-        raise ValueError("Downloaded Studio bundle identity/version did not match the release")
+        raise ValueError("Downloaded Studio bundle identity/version did not match the release "
+                         "(expected {} {}, found {} {})".format(
+                             IDENTIFIER, version, info.get("CFBundleIdentifier"),
+                             info.get("CFBundleShortVersionString")))
     executable = info.get("CFBundleExecutable", "")
     if not executable or Path(executable).name != executable:
         raise ValueError("Invalid Studio executable name")
@@ -156,7 +160,7 @@ def update(app, state, *, dry_run=False, no_upgrade=False):
         record = {"version": version, "sha256": digest}
         if app.exists():
             info = app_info(app)
-            if info.get("CFBundleIdentifier") != IDENTIFIER:
+            if info.get("CFBundleIdentifier") not in (IDENTIFIER, LEGACY_IDENTIFIER):
                 raise ValueError("The existing application is not Proxmark Studio")
             installed = info.get("CFBundleShortVersionString", "")
             if re.fullmatch(r"\d+\.\d+\.\d+", installed) and tuple(map(int, installed.split("."))) > tuple(map(int, version.split("."))):
