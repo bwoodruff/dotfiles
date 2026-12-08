@@ -4,6 +4,9 @@ from contextlib import ExitStack, nullcontext
 import importlib.machinery
 import importlib.util
 import hashlib
+import io
+import subprocess
+import sys
 import json
 import os
 from pathlib import Path
@@ -75,6 +78,7 @@ def esp_image(keg, version="V5", *, chip=12):
 RDV4_OLD = """ [ Client ]
   Iceman/master/v4.21611-suspect 2026-04-14 10:19:30 389522379
  [ Model ]
+  FPC USART for BT add-on... present
   Device.................... RDV4
   Firmware.................. RDV4
  [ ARM ]
@@ -427,6 +431,25 @@ class BackupRotation(unittest.TestCase):
         self.assertTrue(oldest.exists())
 
 
+    def test_corrupt_retained_bootloader_artifacts_prevent_rotation(self):
+        oldest, previous, current = (self.backup(day) for day in (1, 2, 3))
+        image = previous / "bootrom.elf"
+        readback = previous / "bootloader-after.bin"
+        image.write_bytes(b"boot image")
+        readback.write_bytes(b"boot readback")
+        manifest = updater.read_json(previous / "manifest.json")
+        manifest["bootloader"] = {"target_image_sha256": updater.digest(image),
+                                  "after_flash_sha256": updater.digest(readback)}
+        (previous / "manifest.json").write_text(json.dumps(manifest))
+        for artifact in [image, readback]:
+            saved = artifact.read_bytes()
+            artifact.write_bytes(b"corrupt")
+            with self.subTest(artifact=artifact.name), self.assertRaisesRegex(updater.Stop, "bootloader image"):
+                updater.rotate_backups(current, self.device)
+            self.assertTrue(oldest.exists())
+            artifact.write_bytes(saved)
+
+
 class TransactionGuards(unittest.TestCase):
     def setUp(self):
         # Existing main-firmware transaction cases model a PM5 without a BWM.
@@ -613,7 +636,7 @@ class BwmTransactions(unittest.TestCase):
                     flashed = True
                 return ""
 
-            def command(client, port, text, timeout=90):
+            def command(client, port, text, timeout=90, live_log=None):
                 nonlocal uploaded
                 commands.append((text, timeout))
                 if text == "hw version":
@@ -736,6 +759,189 @@ class BwmTransactions(unittest.TestCase):
                 self.assertEqual(result["manifest"]["bwm"]["battery_soc_before"], soc)
                 self.assertEqual(sum(command.startswith("hw bwm upgrade ") for command, _ in result["commands"]), 1)
                 self.assertFalse(any(command.startswith("hw bwm autooff") for command, _ in result["commands"]))
+
+
+class LiveFlasherOutput(unittest.TestCase):
+    def test_partial_prompt_is_visible_before_input_and_transcript_survives_failure(self):
+        # A real child waits for input without printing a newline, like the native flasher.
+        real_popen = subprocess.Popen
+        process = []
+        popen_options = []
+        class Display(io.StringIO):
+            def write(self, text):
+                result = super().write(text)
+                if 'Press ENTER:' in self.getvalue() and process[0].stdin is not None:
+                    process[0].stdin.write(b'\n')
+                    process[0].stdin.close()
+                    process[0].stdin = None
+                return result
+        def spawn(*args, **kwargs):
+            popen_options.append(kwargs.copy())
+            child = real_popen(*args, stdin=subprocess.PIPE, **kwargs)
+            process.append(child)
+            return child
+        display = Display()
+        with tempfile.TemporaryDirectory() as temporary:
+            transcript = Path(temporary) / 'flash.txt'
+            child = [sys.executable, '-c',
+                     'import sys; print("Press ENTER:",end="",flush=True); '
+                     'sys.stdin.readline(); print(" finished ✓",flush=True); sys.exit(3)']
+            with patch.object(updater.subprocess, 'Popen', side_effect=spawn), \
+                    patch.object(updater.sys, 'stdout', display):
+                with self.assertRaises(updater.Stop) as caught:
+                    updater.run(child, timeout=None, live_log=transcript)
+            self.assertNotIn('stdin', popen_options[0])  # Production inherits the Terminal.
+            self.assertEqual(transcript.read_text(), display.getvalue())
+            self.assertIn('Press ENTER: finished ✓', caught.exception.output)
+
+
+class Rdv4BootloaderTransactions(unittest.TestCase):
+    def exercise(self, *, main_needed=True, already_current=False, invalid_main=False,
+                 damage_main=False, missing_blueshark=False, changed_device=False):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary).resolve()
+            prefix = root / 'brew'
+            keg = prefix / 'Cellar/proxmark3/4.23346'
+            old = keg.with_name('4.21611') if main_needed else keg
+            recipe = root / 'proxmark3.rb'
+            recipe.write_text('url "https://example.com/tags/v4.23346.tar.gz"')
+            for path in set((keg, old)):
+                (path / 'bin').mkdir(parents=True)
+                (path / 'bin/proxmark3').write_text('client fixture')
+                (path / 'INSTALL_RECEIPT.json').write_text(json.dumps({
+                    'used_options': ['--with-blueshark'], 'runtime_dependencies': [],
+                    'source': {'spec': 'stable', 'path': str(recipe)}}))
+            active = prefix / 'opt/proxmark3'
+            active.parent.mkdir(parents=True)
+            active.symlink_to(keg)
+            images = keg / 'share/proxmark3/firmware'
+            images.mkdir(parents=True)
+            (images / 'bootrom.elf').write_bytes(elf(0x00100000, b'new bootloader'))
+            (images / 'fullimage.elf').write_bytes(elf(0x00100000 if invalid_main else 0x00102000))
+            memory = bytearray(b'\x11' * (512 * 1024))
+            if already_current:
+                memory[:14] = b'new bootloader'
+            before = (RDV4_OLD if main_needed else RDV4_NEW) + RDV4_STATUS
+            device = updater.identify(before)
+            events, writes = [], []
+            main_written = False
+            def run(args, **kwargs):
+                nonlocal main_written
+                if 'outdated' in args:
+                    return '{"formulae":[],"casks":[]}'
+                if '--flash' in args:
+                    boot = '--unlock-bootloader' in args
+                    events.append('boot write' if boot else 'main write')
+                    writes.append([str(a) for a in args])
+                    self.assertIn('--flush', args)
+                    self.assertIsNone(kwargs['timeout'])
+                    self.assertIn('live_log', kwargs)
+                    image = Path(args[args.index('--image') + 1])
+                    for offset, data in updater.load_segments(image, device, bootloader=boot):
+                        memory[offset:offset + len(data)] = data
+                    if boot and damage_main:
+                        memory[0x2000] ^= 1
+                    if not boot:
+                        main_written = True
+                return ''
+            def command(client, port, text, **kwargs):
+                if text == 'hw version':
+                    events.append('version')
+                    output = RDV4_NEW if main_written or not main_needed else RDV4_OLD
+                    if main_written and missing_blueshark:
+                        output = output.replace('FPC USART for BT add-on... present', 'FPC USART for BT add-on... absent')
+                    return output
+                if text == 'hw status':
+                    return RDV4_STATUS.replace('1234567890ABCDEF', 'FEDCBA0987654321') if changed_device else RDV4_STATUS
+                raise AssertionError(text)
+            def read_flash(client, port, path, size):
+                events.append(path.name)
+                self.assertEqual(size, len(memory))
+                path.write_bytes(memory)
+            stack.enter_context(patch.object(updater.Path, 'home', return_value=root))
+            stack.enter_context(patch.object(updater, 'run', side_effect=run))
+            stack.enter_context(patch.object(updater, 'command', side_effect=command))
+            stack.enter_context(patch.object(updater, 'read_flash', side_effect=read_flash))
+            stack.enter_context(patch.object(updater, 'confirm'))
+            stack.enter_context(patch.object(updater, 'require_idle'))
+            stack.enter_context(patch.object(updater, 'usb_port', return_value='usb'))
+            stack.enter_context(patch.object(updater.time, 'sleep'))
+            stack.enter_context(patch.object(updater, 'uninterrupted_flash', return_value=nullcontext()))
+            rotate = stack.enter_context(patch.object(updater, 'rotate_backups'))
+            probe = stack.enter_context(patch.object(updater, 'probe_bwm'))
+            error = None
+            try:
+                updater.perform(SimpleNamespace(check=False, bootloader=True), 'brew', prefix, 'pm3',
+                                'usb', keg, before, device, {}, old)
+            except updater.Stop as exc:
+                error = exc
+            folder = next((root / 'Applications/proxmark/backups').iterdir())
+            manifest = updater.read_json(folder / 'manifest.json')
+            probe.assert_not_called()
+            if invalid_main or changed_device:
+                self.assertIsNotNone(error)
+                self.assertEqual(writes, [])
+            elif damage_main:
+                self.assertIn('Main firmware changed', str(error))
+                self.assertEqual(len(writes), 1)
+            elif missing_blueshark:
+                self.assertIn('Blueshark', str(error))
+                self.assertEqual(len(writes), 2)
+            else:
+                self.assertIsNone(error)
+                self.assertTrue(manifest['bootloader']['verified'])
+                self.assertEqual(manifest['bootloader']['changed'], not already_current)
+                self.assertTrue(manifest['verified'])
+                self.assertEqual(len(writes), int(not already_current) + int(main_needed))
+                rotate.assert_called_once()
+                if not already_current and main_needed:
+                    self.assertLess(events.index('boot write'), events.index('bootloader-after.bin'))
+                    self.assertLess(events.index('bootloader-after.bin'), events.index('main write'))
+                    self.assertIn('version', events[events.index('boot write') + 1:events.index('bootloader-after.bin')])
+                    self.assertIn('--unlock-bootloader', writes[0])
+                    self.assertNotIn('--unlock-bootloader', writes[1])
+            if error:
+                self.assertFalse(manifest.get('verified', False))
+                rotate.assert_not_called()
+
+    def test_bootloader_restarts_and_is_verified_before_main_flash(self):
+        self.exercise()
+
+    def test_bootloader_only_preserves_already_current_main(self):
+        self.exercise(main_needed=False)
+
+    def test_matching_bootloader_is_not_reflashed(self):
+        self.exercise(already_current=True)
+
+    def test_invalid_main_image_stops_before_any_bootloader_write(self):
+        self.exercise(invalid_main=True)
+
+    def test_main_damage_during_bootloader_update_blocks_main_flash(self):
+        self.exercise(damage_main=True)
+
+    def test_device_identity_change_blocks_bootloader_flash(self):
+        self.exercise(changed_device=True)
+
+    def test_missing_blueshark_support_blocks_success_and_backup_rotation(self):
+        self.exercise(missing_blueshark=True)
+
+    def test_bootloader_image_is_restricted_to_rdv4_boot_region(self):
+        device = updater.identify(RDV4_OLD + RDV4_STATUS)
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'boot.elf'
+            image.write_bytes(elf(0x00100000))
+            self.assertEqual(updater.load_segments(image, device, bootloader=True), [(0, b'firmware')])
+            for address in [0x00102000, 0x08000000, 0x00101FFC]:
+                image.write_bytes(elf(address))
+                with self.subTest(address=address), self.assertRaises(updater.Stop):
+                    updater.load_segments(image, device, bootloader=True)
+            image.write_bytes(elf(0x08000000))
+            with self.assertRaisesRegex(updater.Stop, 'RDV4 only'):
+                updater.load_segments(image, updater.identify(VERSION), bootloader=True)
+        with self.assertRaisesRegex(updater.Stop, 'RDV4 only'), patch.object(updater, 'run') as run:
+            updater.perform(SimpleNamespace(check=False, bootloader=True), None, None, None,
+                            None, None, VERSION, updater.identify(VERSION), {})
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

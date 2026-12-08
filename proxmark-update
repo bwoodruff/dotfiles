@@ -2,6 +2,7 @@
 """Manually update one USB Proxmark, its Homebrew client and a detected PM5 BWM."""
 
 import argparse
+import codecs
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -28,11 +29,14 @@ class Stop(Exception):
     pass
 
 
-def run(args, *, timeout=90, env=None, cwd=None, allow_status=()):
+def run(args, *, timeout=90, env=None, cwd=None, allow_status=(), live_log=None):
     try:
-        result = subprocess.run([str(a) for a in args], cwd=cwd, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, timeout=timeout)
+        if live_log is not None:
+            result = live_process(args, live_log, env=env, cwd=cwd)
+        else:
+            result = subprocess.run([str(a) for a in args], cwd=cwd, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Stop(str(exc)) from exc
     output = ANSI.sub("", result.stdout)
@@ -41,6 +45,41 @@ def run(args, *, timeout=90, env=None, cwd=None, allow_status=()):
         error.output = output  # Preserve the complete OTA transcript in its private log.
         raise error
     return output
+
+
+def live_process(args, path, *, env=None, cwd=None):
+    """Keep native prompts/progress visible, preserve stdin, and save the transcript."""
+    output = bytearray()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    display_ok, log_error = True, None
+    with Path(path).open("wb") as log:
+        with subprocess.Popen([str(a) for a in args], cwd=cwd, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+            for block in iter(lambda: process.stdout.read1(8192), b""):
+                output.extend(block)
+                if log_error is None:
+                    try:
+                        log.write(block)
+                        log.flush()
+                    except OSError as exc:
+                        log_error = exc  # Finish the flash even if logging fails.
+                text = decoder.decode(block)
+                if display_ok:
+                    try:
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+                    except OSError:
+                        display_ok = False  # A closed Terminal must not kill the flasher.
+            if display_ok:
+                try:
+                    sys.stdout.write(decoder.decode(b"", final=True))
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+            status = process.wait()
+    if log_error is not None:
+        raise Stop("Flasher finished, but its transcript could not be saved: " + str(log_error))
+    return subprocess.CompletedProcess(args, status, output.decode("utf-8", "replace"))
 
 
 def digest(path):
@@ -78,8 +117,12 @@ def require_idle(port):
         raise Stop("Unable to check whether the USB port is in use.")
 
 
-def command(client, port, text, timeout=90):
-    return run([client, "--incognito", "-p", port, "-c", text], timeout=timeout)
+def command(client, port, text, timeout=90, live_log=None):
+    args = [client, "--incognito"]
+    if live_log is not None:
+        args.append("--flush")
+    args += ["-p", port, "-c", text]
+    return run(args, timeout=timeout, **({"live_log": live_log} if live_log is not None else {}))
 
 
 def identify(output):
@@ -306,7 +349,7 @@ def update_bwm(client, wrapper, port, device, folder, manifest):
     # retries and lost finalize ACK. Do not kill it or add another retry/reset loop.
     with uninterrupted_flash():
         try:
-            log = command(client, port, "hw bwm upgrade --delay 20 -f " + json.dumps(str(image)), timeout=None)
+            log = command(client, port, "hw bwm upgrade --delay 20 -f " + json.dumps(str(image)), timeout=None, live_log=folder / "bwm-update.txt")
         except Stop as exc:
             log = getattr(exc, "output", str(exc))  # Reset may drop the client; verify it.
     (folder / "bwm-update.txt").write_text(log)
@@ -320,7 +363,7 @@ def update_bwm(client, wrapper, port, device, folder, manifest):
     return port
 
 
-def load_segments(path, device):
+def load_segments(path, device, *, bootloader=False):
     image = path.read_bytes()
     if len(image) < 52 or image[:6] != b"\x7fELF\x01\x01":
         raise Stop("Firmware is not a little-endian ELF32 image.")
@@ -328,7 +371,10 @@ def load_segments(path, device):
     if header[2] != 40 or header[9] != 32:
         raise Stop("Firmware is not an ARM ELF image with expected program headers.")
     base = 0x08000000 if device["model"] == "PM5" else 0x00100000
-    first = base + (0x4000 if device["model"] == "PM5" else 0x2000)
+    main_start = base + (0x4000 if device["model"] == "PM5" else 0x2000)
+    if bootloader and device["model"] != "RDV4":
+        raise Stop("The bootloader option currently supports RDV4 only.")
+    first, limit = (base, main_start) if bootloader else (main_start, base + device["bytes"])
     segments = []
     for index in range(header[10]):
         position = header[5] + index * header[9]
@@ -337,11 +383,11 @@ def load_segments(path, device):
         kind, offset, _, physical, size, _, _, _ = struct.unpack_from("<IIIIIIII", image, position)
         if kind != 1 or not size:
             continue
-        if physical < first or physical + size > base + device["bytes"] or offset + size > len(image):
-            raise Stop("Firmware would cross the main-firmware boundary or device memory limit.")
+        if physical < first or physical + size > limit or offset + size > len(image):
+            raise Stop("Firmware would cross the selected firmware boundary or device memory limit.")
         segments.append((physical - base, image[offset:offset + size]))
     if not segments or min(offset for offset, _ in segments) != first - base:
-        raise Stop("Firmware does not start at the expected main-firmware address.")
+        raise Stop("Firmware does not start at the expected firmware address.")
     ordered = sorted(segments)
     if any(a + len(data) > b for (a, data), (b, _) in zip(ordered, ordered[1:])):
         raise Stop("Firmware contains overlapping load segments.")
@@ -362,6 +408,66 @@ def read_flash(client, port, destination, size):
         size, json.dumps(str(destination.with_suffix("")))), timeout=180)
     if not destination.exists() or destination.stat().st_size != size:
         raise Stop("Processor-flash backup was not saved at the expected length.")
+
+
+def require_blueshark(output):
+    if not re.search(r"FPC USART for BT add-on\.+\s+present\s*$", output, re.MULTILINE):
+        raise Stop("Updated RDV4 does not report Blueshark/FPC USART host support; "
+                   "retain the recovery backup for review.")
+
+
+def wait_for_main(client, wrapper, device):
+    for attempt in range(20):
+        time.sleep(1)
+        port = usb_port(wrapper)
+        if not port:
+            continue
+        require_idle(port)
+        try:
+            output = device_version(client, port)
+        except Stop:
+            continue
+        if identify(output) != device or not matching_versions(output):
+            raise Stop("Device identity or main firmware changed after the bootloader restart.")
+        return port, output
+    raise Stop("The device did not return to its original main firmware after the bootloader update.")
+
+
+def update_bootloader(client, old_client, wrapper, port, device, folder, manifest, image, segments):
+    before = (folder / "main-before.bin").read_bytes()
+    record = {"target_image_sha256": digest(image), "flash_started": False, "verified": False}
+    manifest["bootloader"] = record
+    changed = any(before[offset:offset + len(data)] != data for offset, data in segments)
+    if changed:
+        confirm("Update the RDV4 bootloader alone, restart, then update main firmware? Keep USB connected.")
+        port = usb_port(wrapper)
+        if not port:
+            raise Stop("Reconnect the same RDV4 by USB before updating its bootloader.")
+        require_idle(port)
+        if identify(device_version(old_client, port)) != device:
+            raise Stop("The device changed before the bootloader update.")
+        record["flash_started"] = True
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print("Writing bootloader only; keep USB connected. Interrupts are disabled during flashing…", flush=True)
+        with uninterrupted_flash():
+            log = run([client, "--incognito", "--flush", "-p", port, "--flash",
+                       "--unlock-bootloader", "--image", image], timeout=None,
+                      live_log=folder / "bootloader-flash.txt")
+        (folder / "bootloader-flash.txt").write_text(log)
+        port, output = wait_for_main(old_client, wrapper, device)
+        (folder / "after-bootloader-version.txt").write_text(output)
+        read_flash(old_client, port, folder / "bootloader-after.bin", device["bytes"])
+    else:
+        print("The RDV4 bootloader already matches the bundled image; keeping it.", flush=True)
+        shutil.copy2(folder / "main-before.bin", folder / "bootloader-after.bin")
+    verify_readback(folder / "bootloader-after.bin", segments, device["bytes"])
+    if (folder / "bootloader-after.bin").read_bytes()[0x2000:] != before[0x2000:]:
+        raise Stop("Main firmware changed during the bootloader-only update; retain recovery files.")
+    record.update({"verified": True, "changed": changed,
+                   "after_flash_sha256": digest(folder / "bootloader-after.bin")})
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print("Bootloader readback verified; original main firmware preserved.", flush=True)
+    return port
 
 
 def confirm(text):
@@ -474,6 +580,12 @@ def rotate_backups(folder, device):
                 artifact = keep / name
                 if artifact.is_symlink() or not artifact.is_file() or digest(artifact) != bwm[key]:
                     raise Stop("Retained BWM image failed its checksum: {}".format(artifact))
+        boot = verified[keep].get("bootloader", {})
+        for name, key in (("bootrom.elf", "target_image_sha256"), ("bootloader-after.bin", "after_flash_sha256")):
+            if key in boot:
+                artifact = keep / name
+                if artifact.is_symlink() or not artifact.is_file() or digest(artifact) != boot[key]:
+                    raise Stop("Retained bootloader image failed its checksum: {}".format(artifact))
     for older in previous[1:]:
         shutil.rmtree(older)
         print("Removed older update backup: {}".format(older))
@@ -571,6 +683,9 @@ def firmware_image(brew, prefix, receipt, state, env, folder):
 
 def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg=None):
     backup_keg = backup_keg or keg
+    bootloader = getattr(args, "bootloader", False)
+    if bootloader and device["model"] != "RDV4":
+        raise Stop("--bootloader currently supports RDV4 only; review the PM5 bootloader separately.")
     receipt = read_json(keg / "INSTALL_RECEIPT.json")
     if "--with-blueshark" not in receipt.get("used_options", []):
         raise Stop("This client was not built with Blueshark support; review its installation first.")
@@ -627,16 +742,21 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             print("The BWM target will be checked again against the updated client's bundled image.")
     elif device["model"] == "PM5":
         print("No responsive BWM detected; no module firmware will be written.")
-    if not main_needed and not bwm_pending:
+    if not main_needed and not bwm_pending and not bootloader:
         print("The client/main firmware are current and no BWM update is needed.")
         return
+    if bootloader:
+        print("Plan: update the RDV4 bootloader alone if needed, restart and verify it, then synchronize main firmware.")
     if main_needed:
         print("Plan: {} the client and synchronize {} main firmware.".format(
             "update" if upgrade else "keep", device["model"]))
-    else:
+    elif bwm_pending:
         print("Plan: update the BWM only; keep the client and main firmware.")
-    print("A detected older BWM is updated from the selected client's bundled image. "
-          "Bootloader and FPGA updates remain separate.")
+    if device["model"] == "PM5":
+        print("A detected older BWM is updated from the selected client's bundled image. "
+              "Bootloader and FPGA updates remain separate.")
+    elif not bootloader:
+        print("Bootloader updates are opt-in: use --bootloader for a bootloader-first update.")
     if args.check:
         return
     confirm("Back up this setup and proceed with the update?")
@@ -686,19 +806,28 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             if bwm_needs_update(current_bwm["version"], target["version"]):
                 manifest["bwm"] = prepare_bwm(target, current_bwm, keg, folder)
                 (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if device["model"] == "RDV4":
+            flags = receipt.get("used_options", [])
+            if "--with-blueshark" not in flags or any(flag in flags for flag in ("--with-generic", "--with-small")):
+                raise Stop("Updated client has an unexpected RDV4/Blueshark build configuration.")
+        # Validate both images before starting either flash operation.
         if main_needed:
             if device["model"] == "PM5":
                 image = firmware_image(brew, prefix, receipt, state, env, folder)
             else:
-                flags = receipt.get("used_options", [])
-                if "--with-blueshark" not in flags or any(flag in flags for flag in ("--with-generic", "--with-small")):
-                    raise Stop("Updated client has an unexpected RDV4/Blueshark build configuration.")
                 image = folder / "fullimage.elf"
                 shutil.copy2(active / "share" / "proxmark3" / "firmware" / "fullimage.elf", image)
             segments = load_segments(image, device)
             manifest.update({"updated_client_keg": str(active), "source": receipt["source"],
                              "fullimage_sha256": digest(image), "flash_started": False})
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if bootloader:
+            boot_image = folder / "bootrom.elf"
+            shutil.copy2(active / "share/proxmark3/firmware/bootrom.elf", boot_image)
+            boot_segments = load_segments(boot_image, device, bootloader=True)
+            port = update_bootloader(client, old_client, wrapper, port, device, folder, manifest,
+                                     boot_image, boot_segments)
+        if main_needed:
             if device["model"] == "PM5":
                 confirm("Keep the PM5 connected through the top USB-C port by the yellow button. "
                         "The BWM can stay attached. Ready to write the main firmware?")
@@ -715,9 +844,10 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             flash_started = True
             manifest["flash_started"] = True
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            print("Writing main firmware; keep USB connected…", flush=True)
+            print("Writing main firmware; keep USB connected. Interrupts are disabled during flashing…", flush=True)
             with uninterrupted_flash():
-                log = run([client, "--incognito", "-p", port, "--flash", "--image", image], timeout=None)
+                log = run([client, "--incognito", "--flush", "-p", port, "--flash", "--image", image],
+                          timeout=None, live_log=folder / "flash.txt")
             (folder / "flash.txt").write_text(log)
             port = None
             for _ in range(20):
@@ -728,16 +858,20 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             if not port:
                 raise Stop("The device did not return over USB after flashing.")
         else:
-            segments = [(0, (folder / "main-before.bin").read_bytes())]
+            reference = folder / ("bootloader-after.bin" if bootloader else "main-before.bin")
+            segments = [(0, reference.read_bytes())]
             require_idle(port)
         after = device_version(client, port)
         if identify(after) != device or not matching_versions(after):
             raise Stop("Post-update device identity or firmware version did not match.")
+        if device["model"] == "RDV4":
+            require_blueshark(after)
         (folder / "after-version.txt").write_text(after)
         read_flash(client, port, folder / "main-after.bin", device["bytes"])
         verify_readback(folder / "main-after.bin", segments, device["bytes"])
         boot_end = min(offset for offset, _ in segments)
-        if (folder / "main-before.bin").read_bytes()[:boot_end] != (folder / "main-after.bin").read_bytes()[:boot_end]:
+        boot_reference = folder / ("bootloader-after.bin" if bootloader else "main-before.bin")
+        if boot_reference.read_bytes()[:boot_end] != (folder / "main-after.bin").read_bytes()[:boot_end]:
             raise Stop("Bootloader bytes changed unexpectedly; retain the recovery backup.")
         manifest["main_verified"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -747,7 +881,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         manifest["verified"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     except BaseException:
-        if host_changed and not flash_started and not manifest.get("bwm", {}).get("flash_started"):
+        if host_changed and not flash_started and not manifest.get("bwm", {}).get("flash_started") and not manifest.get("bootloader", {}).get("flash_started"):
             try:
                 link_client(brew, keg, env)
                 run([old_client, "--incognito", "--version"], env=env)
@@ -755,8 +889,8 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             except Stop:
                 print("Previous-client recovery needs review. Backup: {}".format(folder), file=sys.stderr)
                 raise
-        elif flash_started or manifest.get("bwm", {}).get("flash_started"):
-            print("Kept the matching client for firmware recovery. Backup, images and logs: {}. "
+        elif flash_started or manifest.get("bwm", {}).get("flash_started") or manifest.get("bootloader", {}).get("flash_started"):
+            print("Kept the selected client and archived backup client for firmware recovery. Backup, images and logs: {}. "
                   "Do not restore only the old client. A failed BWM update must be reviewed "
                   "separately; do not power-cycle during an erase.".format(folder), file=sys.stderr)
         raise
@@ -771,6 +905,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="identify the device and report updates without installing or flashing")
+    parser.add_argument("--bootloader", action="store_true", help="RDV4 only: update bootloader alone if needed, restart and verify, then update main firmware")
     args = parser.parse_args(argv)
     os.umask(0o077)
     if sys.platform != "darwin":
