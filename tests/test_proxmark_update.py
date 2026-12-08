@@ -27,6 +27,10 @@ VERSION = """ [ Client ]
  [ Model ]
   Firmware.................. PM5
  [ ARM ]
+  Bootrom.... Iceman/HEAD/v4.23346-282-g992811293-suspect 2026-11-07 08:25:04 f9d0f1f89
+ [ FPGA ]
+  Usercode... 0x00001234
+ [ ARM ]
   OS......... Iceman/HEAD/v4.23346-282-g992811293-suspect 2026-11-07 08:25:05 f9d0f1f89
   --= Nonvolatile Program Memory Size: 1024 KB, Used: 374795 bytes (36%)
   --= Processor Unique ID: 0x123456789ABC
@@ -75,6 +79,15 @@ def esp_image(keg, version="V5", *, chip=12):
     return image
 
 
+def fpga_fixture(keg, usercode=0x1234):
+    resources = keg / "share/proxmark3/resources"
+    resources.mkdir(parents=True, exist_ok=True)
+    image = resources / "fpga_pm5.bin"
+    image.write_bytes(b"\xff" * 128 + b"\x0a\x00\x00\x00" + usercode.to_bytes(4, "big") + b"\xff" * 16)
+    image.with_suffix(".sha512.txt").write_text(hashlib.sha512(image.read_bytes()).hexdigest() + "  fpga_pm5.bin\n")
+    return updater.fpga_image(keg)
+
+
 RDV4_OLD = """ [ Client ]
   Iceman/master/v4.21611-suspect 2026-04-14 10:19:30 389522379
  [ Model ]
@@ -87,7 +100,8 @@ RDV4_OLD = """ [ Client ]
  [ Hardware ]
   --= Embedded flash memory 512K bytes ( 82% used )
 """
-RDV4_NEW = RDV4_OLD.replace("v4.21611", "v4.23346").replace("389522379", "123456789")
+RDV4_NEW = (RDV4_OLD.replace("v4.21611", "v4.23346").replace("389522379", "123456789")
+            .replace("v4.19552", "v4.23346").replace("a3319015f", "123456789"))
 RDV4_STATUS = """[#] Flash memory
 [#]   Init.................... ok
 [#]   Unique ID (be).......... 0x1234567890ABCDEF
@@ -151,17 +165,22 @@ class Rdv4Compatibility(unittest.TestCase):
                 image = keg / "share/proxmark3/firmware/fullimage.elf"
                 image.parent.mkdir(parents=True)
                 image.write_bytes(elf(0x00102000))
+                (image.parent / "bootrom.elf").write_bytes(elf(0x00100000, b"new boot"))
                 before = RDV4_OLD + RDV4_STATUS
                 device = updater.identify(before)
                 flashed = False
+                boot_written = False
                 calls, reads = [], []
                 def run(args, **kwargs):
-                    nonlocal flashed
+                    nonlocal flashed, boot_written
                     calls.append([str(arg) for arg in args])
                     if "outdated" in args:
                         return '{"formulae":[],"casks":[]}'
                     if "--flash" in args:
-                        flashed = True
+                        if "--unlock-bootloader" in args:
+                            boot_written = True
+                        else:
+                            flashed = True
                     return ""
                 def command(client, port, text, **kwargs):
                     if text == "hw version":
@@ -172,6 +191,8 @@ class Rdv4Compatibility(unittest.TestCase):
                 def read_flash(client, port, path, size):
                     reads.append(client)
                     memory = bytearray(size)
+                    if boot_written:
+                        memory[:8] = b"new boot"
                     if flashed:
                         memory[0x2000:0x2008] = b"firmware"
                     path.write_bytes(memory)
@@ -200,7 +221,8 @@ class Rdv4Compatibility(unittest.TestCase):
                     self.assertIn(str((path / "bin/proxmark3").relative_to(prefix)), archived)
                 self.assertEqual(reads[:2], [old / "bin/proxmark3"] * 2)
                 self.assertTrue(flashed)
-                self.assertFalse(any("upgrade" in call or "--unlock-bootloader" in call for call in calls))
+                self.assertFalse(any("upgrade" in call for call in calls))
+                self.assertEqual(sum("--unlock-bootloader" in call for call in calls), 1)
                 self.assertEqual(calls[-1], ["brew", "pin", updater.FORMULA])
                 self.assertEqual(active.resolve(), keg)
                 probe.assert_not_called()
@@ -349,7 +371,7 @@ class FirmwareBuild(unittest.TestCase):
             commit = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                       "-c", "commit.gpgsign=false", "commit", "-qm"]
             makefile = repo / "Makefile"
-            makefile.write_text("fullimage:\n\tmkdir -p armsrc/obj\n\tprintf first > armsrc/obj/fullimage.elf\n")
+            makefile.write_text("fullimage:\n\tmkdir -p armsrc/obj\n\tprintf first > armsrc/obj/fullimage.elf\nbootrom:\n\tmkdir -p bootrom/obj\n\tprintf first-boot > bootrom/obj/bootrom.elf\n")
             updater.run(["git", "add", "Makefile"], cwd=repo)
             updater.run(commit + ["first"], cwd=repo)
             revision = updater.run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
@@ -372,8 +394,9 @@ class FirmwareBuild(unittest.TestCase):
                 return real_run(args, **kwargs)
             receipt = {"source": {"spec": "head", "scm_revision": revision}}
             with patch.object(updater, "run", side_effect=local_run):
-                image = updater.firmware_image("brew", root, receipt, state, os.environ, folder)
+                image = updater.firmware_image("brew", root, receipt, state, os.environ, folder, bootloader=True)
             self.assertEqual(image.read_bytes(), b"first")
+            self.assertEqual((folder / "bootrom.elf").read_bytes(), b"first-boot")
             self.assertEqual(list(builds.iterdir()), [stale])
             self.assertEqual(updater.run(["git", "status", "--porcelain"], cwd=stale), before)
 
@@ -449,6 +472,18 @@ class BackupRotation(unittest.TestCase):
             self.assertTrue(oldest.exists())
             artifact.write_bytes(saved)
 
+    def test_corrupt_retained_fpga_image_prevents_rotation(self):
+        oldest, previous, current = (self.backup(day) for day in (1, 2, 3))
+        image = previous / "fpga-target.bin"
+        image.write_bytes(b"fpga")
+        manifest = updater.read_json(previous / "manifest.json")
+        manifest["fpga"] = {"target_sha256": updater.digest(image)}
+        (previous / "manifest.json").write_text(json.dumps(manifest))
+        image.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(updater.Stop, "FPGA image"):
+            updater.rotate_backups(current, self.device)
+        self.assertTrue(oldest.exists())
+
 
 class TransactionGuards(unittest.TestCase):
     def setUp(self):
@@ -467,6 +502,10 @@ class TransactionGuards(unittest.TestCase):
         self.receipt = {"used_options": ["--with-blueshark"], "source": {
             "spec": "head", "scm_revision": "a" * 40}}
         self.device = updater.identify(VERSION)
+        fpga = fpga_fixture(self.keg)
+        mock_fpga = patch.object(updater, "fpga_image", return_value=fpga)
+        mock_fpga.start()
+        self.addCleanup(mock_fpga.stop)
 
     def perform(self, check):
         updater.perform(SimpleNamespace(check=check), "brew", self.prefix, "pm3", "/dev/cu.usbmodem1",
@@ -564,6 +603,9 @@ class TransactionGuards(unittest.TestCase):
             return ""
         def read_flash(client, port, destination, size):
             destination.write_bytes(b"\0" * size)
+        def build(*args, **kwargs):
+            (args[5] / "bootrom.elf").write_bytes(elf(0x08000000))
+            return image
         with ExitStack() as stack:
             stack.enter_context(patch.object(updater.Path, "home", return_value=self.home))
             stack.enter_context(patch.object(updater, "read_json", side_effect=lambda path:
@@ -574,7 +616,8 @@ class TransactionGuards(unittest.TestCase):
             stack.enter_context(patch.object(updater, "read_flash", side_effect=read_flash))
             stack.enter_context(patch.object(updater, "python315_recipe", return_value=nullcontext()))
             stack.enter_context(patch.object(updater, "uninterrupted_flash", return_value=nullcontext()))
-            stack.enter_context(patch.object(updater, "firmware_image", return_value=image))
+            stack.enter_context(patch.object(updater, "firmware_image", side_effect=build))
+            stack.enter_context(patch.object(updater, "update_bootloader", side_effect=lambda *a: a[3]))
             stack.enter_context(patch.object(updater, "usb_port", return_value="/dev/cu.usbmodem1"))
             stack.enter_context(patch.object(updater, "require_idle"))
             current = VERSION if fail_during_flash else VERSION.replace("0x123456789ABC", "0xDEADBEEF")
@@ -621,6 +664,7 @@ class BwmTransactions(unittest.TestCase):
             image = root / "fullimage.elf"
             image.write_bytes(elf())
             device = updater.identify(VERSION)
+            fpga = fpga_fixture(keg)
             calls, commands = [], []
             flashed, uploaded = False, current
 
@@ -661,6 +705,15 @@ class BwmTransactions(unittest.TestCase):
             def snapshot(*args):
                 return {"device": device}
 
+            def build(*args, **kwargs):
+                (args[5] / "bootrom.elf").write_bytes(elf(0x08000000))
+                return image
+
+            def boot_step(*args):
+                folder = args[5]
+                (folder / "bootloader-after.bin").write_bytes((folder / "main-before.bin").read_bytes())
+                return args[3]
+
             stack.enter_context(patch.object(updater.Path, "home", return_value=root))
             stack.enter_context(patch.object(updater, "run", side_effect=run))
             stack.enter_context(patch.object(updater, "command", side_effect=command))
@@ -672,7 +725,9 @@ class BwmTransactions(unittest.TestCase):
             stack.enter_context(patch.object(updater, "python315_recipe", return_value=nullcontext()))
             stack.enter_context(patch.object(updater, "uninterrupted_flash", return_value=nullcontext()))
             stack.enter_context(patch.object(updater, "cached_head", return_value=None))
-            build = stack.enter_context(patch.object(updater, "firmware_image", return_value=image))
+            stack.enter_context(patch.object(updater, "fpga_image", return_value=fpga))
+            stack.enter_context(patch.object(updater, "update_bootloader", side_effect=boot_step))
+            build = stack.enter_context(patch.object(updater, "firmware_image", side_effect=build))
             confirm = stack.enter_context(patch.object(updater, "confirm"))
             rotate = stack.enter_context(patch.object(updater, "rotate_backups"))
             link = stack.enter_context(patch.object(updater, "link_client"))
@@ -936,12 +991,204 @@ class Rdv4BootloaderTransactions(unittest.TestCase):
                 with self.subTest(address=address), self.assertRaises(updater.Stop):
                     updater.load_segments(image, device, bootloader=True)
             image.write_bytes(elf(0x08000000))
-            with self.assertRaisesRegex(updater.Stop, 'RDV4 only'):
+            self.assertEqual(updater.load_segments(image, updater.identify(VERSION), bootloader=True), [(0, b'firmware')])
+            image.write_bytes(elf(0x08004000))
+            with self.assertRaises(updater.Stop):
                 updater.load_segments(image, updater.identify(VERSION), bootloader=True)
-        with self.assertRaisesRegex(updater.Stop, 'RDV4 only'), patch.object(updater, 'run') as run:
-            updater.perform(SimpleNamespace(check=False, bootloader=True), None, None, None,
-                            None, None, VERSION, updater.identify(VERSION), {})
-        run.assert_not_called()
+
+
+class Pm5Components(unittest.TestCase):
+    def exercise(self, *, check=False, boot_old=True, fpga_old=True, main_old=False,
+                 client_upgrade=False, bwm_old=False, bad_boot=False, bad_main=False, bad_fpga=False,
+                 wrong_fpga_after_cycle=False, changed_after_cycle=False, upload_failure=False,
+                 requires_power_cycle=False):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary).resolve()
+            prefix = root / 'brew'
+            keg = prefix / 'Cellar/proxmark3/HEAD-aaaaaaa'
+            old = keg.with_name('HEAD-older') if main_old else keg
+            recipe = root / 'recipe.rb';recipe.write_text('fixture')
+            receipt = {'used_options':['--with-blueshark'], 'runtime_dependencies':[],
+                       'source':{'spec':'head', 'scm_revision':'a'*40, 'path':str(recipe)}}
+            for path in set((keg,old)):
+                esp_image(path)
+                fpga_fixture(path)
+                (path/'bin').mkdir();(path/'bin/proxmark3').write_text('client')
+                (path/'INSTALL_RECEIPT.json').write_text(json.dumps(receipt))
+            recovery = keg.with_name('HEAD-recovery')
+            fpga_fixture(recovery,0x1111)
+            active = prefix/'opt/proxmark3';active.parent.mkdir(parents=True);active.symlink_to(keg)
+            if bad_fpga:
+                (keg/'share/proxmark3/resources/fpga_pm5.bin').write_bytes(b'corrupt')
+            next_keg = keg.with_name('HEAD-bbbbbbb')
+            if client_upgrade:
+                esp_image(next_keg)
+                fpga_fixture(next_keg,0x5678)
+                (next_keg/'bin').mkdir();(next_keg/'bin/proxmark3').write_text('new client')
+                (next_keg/'INSTALL_RECEIPT.json').write_text(json.dumps(dict(receipt,source=dict(receipt['source'],scm_revision='b'*40))))
+            target = VERSION if not (main_old or client_upgrade) else VERSION.replace('-282-g992811293','-283-gabcdef123').replace('f9d0f1f89','aaaaaaaaa')
+            memory=bytearray(b'\xff'*(1024*1024))
+            memory[:8]=b'old boot' if boot_old else b'new boot'
+            memory[0x4000:0x4008]=b'old main' if main_old or client_upgrade else b'firmware'
+            state={'boot':not boot_old,'main':not (main_old or client_upgrade),
+                   'fpga_code':0x1111 if fpga_old else 0x1234,'uploaded':False,'bwm':not bwm_old}
+            events=[]
+            def version(client):
+                output=VERSION if client==old/'bin/proxmark3' and (main_old or client_upgrade) else target
+                os_line=next(line for line in (target if state['main'] else VERSION).splitlines() if line.strip().startswith('OS.'))
+                boot_line=next(line for line in target.splitlines() if line.strip().startswith('Bootrom.'))
+                if not state['boot']:
+                    boot_line=boot_line.replace('-282-g992811293','-200-g111111111').replace('-283-gabcdef123','-200-g111111111')
+                output=updater.re.sub(r'^  OS\..*$',os_line,output,flags=updater.re.MULTILINE)
+                output=updater.re.sub(r'^  Bootrom\..*$',boot_line,output,flags=updater.re.MULTILINE)
+                output=output.replace('0x00001234','0x{:08X}'.format(state['fpga_code']))
+                if changed_after_cycle and 'cycle' in events:
+                    output=output.replace('0x123456789ABC','0xDEADBEEF')
+                return output
+            def run(args,**kwargs):
+                if 'ls-remote' in args:return ('b' if client_upgrade else 'a')*40+'\tHEAD\n'
+                if 'upgrade' in args:
+                    active.unlink();active.symlink_to(next_keg)
+                if '--flash' in args:
+                    boot='--unlock-bootloader' in args
+                    events.append('boot' if boot else 'main')
+                    self.assertIsNone(kwargs['timeout']);self.assertIn('live_log',kwargs)
+                    image=Path(args[args.index('--image')+1])
+                    for offset,data in updater.load_segments(image,updater.identify(VERSION),bootloader=boot):
+                        memory[offset:offset+len(data)]=data
+                    state['boot' if boot else 'main']=True
+                return ''
+            def command(client,port,text,**kwargs):
+                if text=='hw version':return version(client)
+                if text=='hw status':return NEW_BWM if state['bwm'] else OLD_BWM
+                if text.startswith('hw fpga config -f '):
+                    events.append('fpga');state['uploaded']=True
+                    self.assertIsNone(kwargs['timeout']);self.assertIn('live_log',kwargs)
+                    if upload_failure:return 'Failed to finish FPGA configuration: -8'
+                    if not (requires_power_cycle or wrong_fpga_after_cycle or changed_after_cycle):
+                        state['fpga_code']=0x5678 if client_upgrade else 0x1234
+                    return 'FPGA configuration successfully! Total time: 2 s'
+                if text.startswith('hw bwm upgrade '):
+                    events.append('bwm');state['bwm']=True;return 'uploaded'
+                raise AssertionError(text)
+            def read_flash(client,port,path,size):
+                events.append(path.name);path.write_bytes(memory)
+            def build(*args,**kwargs):
+                events.append('build')
+                folder=args[5]
+                if kwargs['bootloader']:
+                    (folder/'bootrom.elf').write_bytes(elf(0x00100000 if bad_boot else 0x08000000,b'new boot'))
+                image=folder/'fullimage.elf'
+                image.write_bytes(elf(0x00102000 if bad_main else 0x08004000))
+                return image
+            def confirm(text):
+                events.append('confirm')
+                if 'power cycle?' in text:
+                    events.append('cycle')
+                    if not wrong_fpga_after_cycle:state['fpga_code']=0x5678 if client_upgrade else 0x1234
+            stack.enter_context(patch.object(updater.Path,'home',return_value=root))
+            stack.enter_context(patch.object(updater,'run',side_effect=run))
+            stack.enter_context(patch.object(updater,'command',side_effect=command))
+            stack.enter_context(patch.object(updater,'read_flash',side_effect=read_flash))
+            stack.enter_context(patch.object(updater,'require_idle'))
+            stack.enter_context(patch.object(updater,'usb_port',return_value='usb'))
+            stack.enter_context(patch.object(updater,'confirm',side_effect=confirm))
+            stack.enter_context(patch.object(updater.time,'sleep'))
+            stack.enter_context(patch.object(updater,'python315_recipe',return_value=nullcontext()))
+            stack.enter_context(patch.object(updater,'cached_head',return_value=None))
+            stack.enter_context(patch.object(updater,'firmware_image',side_effect=build))
+            stack.enter_context(patch.object(updater,'uninterrupted_flash',return_value=nullcontext()))
+            rotate=stack.enter_context(patch.object(updater,'rotate_backups'))
+            link=stack.enter_context(patch.object(updater,'link_client'))
+            error=None
+            try:
+                updater.perform(SimpleNamespace(check=check), 'brew',prefix,'pm3','usb',keg,
+                                version(old/'bin/proxmark3'),updater.identify(VERSION),{},old)
+            except updater.Stop as exc:error=exc
+            manifests=list((root/'Applications/proxmark/backups').glob('*/manifest.json'))
+            manifest=updater.read_json(manifests[0]) if manifests else None
+            if check or not (boot_old or fpga_old or main_old or bwm_old):
+                self.assertIsNone(error);self.assertIsNone(manifest)
+                self.assertFalse(any(e in events for e in ['confirm','build','boot','main','fpga','bwm']))
+            elif bad_boot or bad_main or bad_fpga:
+                self.assertIsNotNone(error)
+                self.assertFalse(any(e in events for e in ['boot','main','fpga','bwm']))
+            elif wrong_fpga_after_cycle or changed_after_cycle or upload_failure:
+                self.assertIsNotNone(error);self.assertFalse(manifest.get('verified',False))
+                rotate.assert_not_called();link.assert_not_called()
+                self.assertNotIn('bwm',events)
+                if upload_failure:self.assertNotIn('cycle',events)
+            else:
+                self.assertIsNone(error)
+                self.assertTrue(manifest['verified']);rotate.assert_called_once()
+                self.assertEqual('boot' in events,boot_old)
+                self.assertEqual('main' in events,main_old or client_upgrade)
+                self.assertEqual('fpga' in events,fpga_old or client_upgrade)
+                self.assertEqual('bwm' in events,bwm_old)
+                if boot_old:
+                    self.assertTrue(manifest['bootloader']['verified'])
+                    self.assertLess(events.index('boot'),events.index('bootloader-after.bin'))
+                    self.assertLess(events.index('bootloader-after.bin'),events.index('main-after.bin'))
+                if fpga_old or client_upgrade:
+                    self.assertTrue(manifest['fpga']['verified'])
+                    self.assertEqual(manifest['fpga']['after_usercode'],0x5678 if client_upgrade else 0x1234)
+                    self.assertIn('recovery_sha256',manifest['fpga'])
+                    self.assertEqual('cycle' in events, requires_power_cycle)
+                    self.assertEqual(manifest['fpga']['power_cycle_required'],requires_power_cycle)
+                if bwm_old:
+                    self.assertTrue(manifest['bwm']['verified'])
+                    if fpga_old:self.assertLess(events.index('fpga'),events.index('bwm'))
+                if main_old:
+                    self.assertLess(events.index('bootloader-after.bin'),events.index('main'))
+                    self.assertLess(events.index('main-after.bin'),events.index('fpga'))
+            if error and manifest:self.assertFalse(manifest.get('verified',False))
+
+    def test_current_main_still_updates_older_bootloader_and_fpga_by_default(self):
+        self.exercise()
+
+    def test_all_components_run_in_order_and_are_verified(self):
+        self.exercise(main_old=True,bwm_old=True)
+
+    def test_new_client_fpga_image_is_rechecked_after_homebrew_upgrade(self):
+        self.exercise(client_upgrade=True,fpga_old=False)
+
+    def test_bootloader_only_does_not_rewrite_current_main_or_fpga(self):
+        self.exercise(fpga_old=False)
+
+    def test_fpga_only_does_not_rewrite_current_processor_firmware(self):
+        self.exercise(boot_old=False)
+
+    def test_power_cycle_is_requested_only_when_native_reload_keeps_reporting_old_fpga(self):
+        self.exercise(requires_power_cycle=True)
+
+    def test_check_reports_old_components_without_building_backing_up_or_flashing(self):
+        self.exercise(check=True)
+
+    def test_matching_components_exit_without_backup_or_flash(self):
+        self.exercise(boot_old=False,fpga_old=False)
+
+    def test_invalid_targets_stop_before_any_firmware_write(self):
+        for option in ['bad_boot','bad_main','bad_fpga']:
+            with self.subTest(option=option):self.exercise(**{option:True})
+
+    def test_failed_fpga_upload_never_prompts_for_power_cycle_or_reports_success(self):
+        self.exercise(upload_failure=True,bwm_old=True)
+
+    def test_old_fpga_after_power_cycle_blocks_success_and_bwm_update(self):
+        self.exercise(wrong_fpga_after_cycle=True,bwm_old=True)
+
+    def test_changed_device_after_power_cycle_blocks_success_and_bwm_update(self):
+        self.exercise(changed_after_cycle=True,bwm_old=True)
+
+    def test_fpga_image_rejects_wrong_checksum_and_missing_footer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            keg=Path(temporary);fpga_fixture(keg)
+            image=keg/'share/proxmark3/resources/fpga_pm5.bin'
+            image.write_bytes(b'bad image')
+            with self.assertRaisesRegex(updater.Stop,'SHA-512'):updater.fpga_image(keg)
+            image.with_suffix('.sha512.txt').write_text(hashlib.sha512(image.read_bytes()).hexdigest())
+            with self.assertRaisesRegex(updater.Stop,'usercode trailer'):updater.fpga_image(keg)
+        with self.assertRaises(updater.Stop):updater.fpga_usercode(' [ FPGA ] unknown')
 
 
 if __name__ == "__main__":

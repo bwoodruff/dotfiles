@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Manually update one USB Proxmark, its Homebrew client and a detected PM5 BWM."""
+"""Update a USB Proxmark and its client, including PM5 bootloader, FPGA and detected BWM."""
 
 import argparse
 import codecs
@@ -179,9 +179,9 @@ def select_backup_client(keg, port):
                "A matching client is needed to identify and back it up before updating.")
 
 
-def matching_versions(output):
+def matching_versions(output, component="OS"):
     client = re.search(r"\[ Client \]\s*\n\s*(\S+).*?\s([0-9a-f]{9})\s*$", output, re.MULTILINE)
-    firmware = re.search(r"^\s*OS\.+\s*(\S+).*?\s([0-9a-f]{9})\s*$", output, re.MULTILINE)
+    firmware = re.search(r"^\s*" + re.escape(component) + r"\.+\s*(\S+).*?\s([0-9a-f]{9})\s*$", output, re.MULTILINE)
     def version(match):
         return (match.group(1).rsplit("/", 1)[-1].removesuffix("-suspect"), match.group(2))
     return bool(client and firmware and version(client) == version(firmware))
@@ -372,8 +372,6 @@ def load_segments(path, device, *, bootloader=False):
         raise Stop("Firmware is not an ARM ELF image with expected program headers.")
     base = 0x08000000 if device["model"] == "PM5" else 0x00100000
     main_start = base + (0x4000 if device["model"] == "PM5" else 0x2000)
-    if bootloader and device["model"] != "RDV4":
-        raise Stop("The bootloader option currently supports RDV4 only.")
     first, limit = (base, main_start) if bootloader else (main_start, base + device["bytes"])
     segments = []
     for index in range(header[10]):
@@ -428,9 +426,9 @@ def wait_for_main(client, wrapper, device):
         except Stop:
             continue
         if identify(output) != device or not matching_versions(output):
-            raise Stop("Device identity or main firmware changed after the bootloader restart.")
+            raise Stop("Device identity or main firmware changed during the reconnect.")
         return port, output
-    raise Stop("The device did not return to its original main firmware after the bootloader update.")
+    raise Stop("The device did not return to matching main firmware over USB.")
 
 
 def update_bootloader(client, old_client, wrapper, port, device, folder, manifest, image, segments):
@@ -439,10 +437,12 @@ def update_bootloader(client, old_client, wrapper, port, device, folder, manifes
     manifest["bootloader"] = record
     changed = any(before[offset:offset + len(data)] != data for offset, data in segments)
     if changed:
-        confirm("Update the RDV4 bootloader alone, restart, then update main firmware? Keep USB connected.")
+        confirm("Update the {} bootloader alone, restart and verify before continuing? "
+                "Keep USB connected{}.".format(device["model"],
+                    " through the top port; the BWM can stay attached" if device["model"] == "PM5" else ""))
         port = usb_port(wrapper)
         if not port:
-            raise Stop("Reconnect the same RDV4 by USB before updating its bootloader.")
+            raise Stop("Reconnect the same Proxmark by USB before updating its bootloader.")
         require_idle(port)
         if identify(device_version(old_client, port)) != device:
             raise Stop("The device changed before the bootloader update.")
@@ -458,15 +458,100 @@ def update_bootloader(client, old_client, wrapper, port, device, folder, manifes
         (folder / "after-bootloader-version.txt").write_text(output)
         read_flash(old_client, port, folder / "bootloader-after.bin", device["bytes"])
     else:
-        print("The RDV4 bootloader already matches the bundled image; keeping it.", flush=True)
+        print("The bootloader already matches the selected image; keeping it.", flush=True)
         shutil.copy2(folder / "main-before.bin", folder / "bootloader-after.bin")
     verify_readback(folder / "bootloader-after.bin", segments, device["bytes"])
-    if (folder / "bootloader-after.bin").read_bytes()[0x2000:] != before[0x2000:]:
+    main_offset = 0x4000 if device["model"] == "PM5" else 0x2000
+    if (folder / "bootloader-after.bin").read_bytes()[main_offset:] != before[main_offset:]:
         raise Stop("Main firmware changed during the bootloader-only update; retain recovery files.")
     record.update({"verified": True, "changed": changed,
                    "after_flash_sha256": digest(folder / "bootloader-after.bin")})
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print("Bootloader readback verified; original main firmware preserved.", flush=True)
+    return port
+
+
+def fpga_usercode(output):
+    match = re.search(r"^\s*Usercode\.+\s*(0x[0-9a-fA-F]{8})\b", output, re.MULTILINE)
+    if not match:
+        raise Stop("Unable to read the PM5 FPGA usercode; refusing to guess its update state.")
+    return int(match.group(1), 16)
+
+
+def fpga_image(keg):
+    image = keg / "share/proxmark3/resources/fpga_pm5.bin"
+    data = image.read_bytes()
+    checksum_file = image.with_suffix(".sha512.txt")
+    checksum = checksum_file.read_text().split()
+    if (not checksum or not re.fullmatch(r"[0-9a-fA-F]{128}", checksum[0])
+            or hashlib.sha512(data).hexdigest() != checksum[0].lower()):
+        raise Stop("The bundled PM5 FPGA image failed its SHA-512 check.")
+    # The native client reads the final 0x0A command in the last 64 bytes.
+    trailer = data[-64:]
+    offset = trailer.rfind(b"\x0a\x00\x00\x00")
+    if offset < 0 or offset + 8 > len(trailer):
+        raise Stop("The bundled PM5 FPGA image has no valid usercode trailer.")
+    return {"path": image, "checksum_path": checksum_file,
+            "usercode": int.from_bytes(trailer[offset + 4:offset + 8], "big"),
+            "sha256": digest(image), "sha512": checksum[0].lower()}
+
+
+def prepare_fpga(target, running, keg, folder):
+    shutil.copy2(target["path"], folder / "fpga-target.bin")
+    shutil.copy2(target["checksum_path"], folder / "fpga-target.sha512.txt")
+    record = {"before_usercode": running, "target_usercode": target["usercode"],
+              "target_sha256": target["sha256"], "target_sha512": target["sha512"],
+              "flash_started": False, "verified": False}
+    # Preserve a validated bundled recovery image when a retained keg matches.
+    for candidate in [keg] + sorted(keg.parent.iterdir(), reverse=True):
+        if candidate.is_symlink() or not candidate.is_dir():
+            continue
+        try:
+            recovery = fpga_image(candidate)
+        except (OSError, Stop):
+            continue
+        if recovery["usercode"] == running:
+            shutil.copy2(recovery["path"], folder / "fpga-before.bin")
+            shutil.copy2(recovery["checksum_path"], folder / "fpga-before.sha512.txt")
+            record["recovery_sha256"] = recovery["sha256"]
+            break
+    return record
+
+
+def update_fpga(client, wrapper, port, device, folder, manifest):
+    record = manifest["fpga"]
+    require_idle(port)
+    before = device_version(client, port)
+    if (identify(before) != device or not matching_versions(before)
+            or fpga_usercode(before) != record["before_usercode"]):
+        raise Stop("Device or firmware changed before the FPGA update.")
+    image = folder / "fpga-target.bin"
+    if (digest(image) != record["target_sha256"]
+            or hashlib.sha512(image.read_bytes()).hexdigest() != record["target_sha512"]):
+        raise Stop("The saved FPGA update image changed; refusing to flash it.")
+    confirm("Update the PM5 FPGA flash? Keep top USB connected; the BWM can stay attached.")
+    record["flash_started"] = True
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print("Writing FPGA flash; keep USB connected. Interrupts are disabled during flashing…", flush=True)
+    with uninterrupted_flash():
+        output = command(client, port, "hw fpga config -f " + json.dumps(str(image)),
+                         timeout=None, live_log=folder / "fpga-update.txt")
+    if "FPGA configuration successfully!" not in output:
+        raise Stop("FPGA upload did not report success; keep USB connected and review fpga-update.txt.")
+    port, after = wait_for_main(client, wrapper, device)
+    record["power_cycle_required"] = fpga_usercode(after) != record["target_usercode"]
+    if record["power_cycle_required"]:
+        confirm("FPGA upload finished but the old image is still reported. Hold the yellow button "
+                "until the running LED pattern, then release. Unplug USB, then reconnect the top "
+                "USB-C port normally without holding the button. Leave the BWM installed. "
+                "Is it reconnected after this power cycle?")
+        port, after = wait_for_main(client, wrapper, device)
+    (folder / "fpga-after-version.txt").write_text(after)
+    if fpga_usercode(after) != record["target_usercode"]:
+        raise Stop("FPGA did not report the target usercode; update remains unverified.")
+    record.update({"verified": True, "after_usercode": fpga_usercode(after)})
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print("FPGA verified: 0x{:08X}.".format(record["after_usercode"]), flush=True)
     return port
 
 
@@ -539,7 +624,8 @@ def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
         "their opt/link records together, then restore matching device firmware. The raw main\n"
         "flash includes the bootloader: do not pass main-before.bin to a fullimage flasher.\n"
         "Original full recovery backups are under ~/Applications/proxmark/backups.\n"
-        "PM5 FPGA, external flash and factory EEPROM are outside this routine update.\n"
+        "PM5 external flash and factory EEPROM are outside this routine update.\n"
+        "FPGA updates save validated bundled target/recovery images when available, not a flash dump.\n"
         "BWM updates save bwm-target.bin and, when available, bwm-before.bin: verified\n"
         "bundled images, not a raw dump of ESP flash or its Wi-Fi/BLE settings.\n"
         "Use a matching client and hw bwm upgrade over USB for BWM image recovery.\n")
@@ -586,6 +672,12 @@ def rotate_backups(folder, device):
                 artifact = keep / name
                 if artifact.is_symlink() or not artifact.is_file() or digest(artifact) != boot[key]:
                     raise Stop("Retained bootloader image failed its checksum: {}".format(artifact))
+        fpga = verified[keep].get("fpga", {})
+        for name, key in (("fpga-target.bin", "target_sha256"), ("fpga-before.bin", "recovery_sha256")):
+            if key in fpga:
+                artifact = keep / name
+                if artifact.is_symlink() or not artifact.is_file() or digest(artifact) != fpga[key]:
+                    raise Stop("Retained FPGA image failed its checksum: {}".format(artifact))
     for older in previous[1:]:
         shutil.rmtree(older)
         print("Removed older update backup: {}".format(older))
@@ -646,7 +738,7 @@ def cached_head(keg, revision, options):
     return None
 
 
-def firmware_image(brew, prefix, receipt, state, env, folder):
+def firmware_image(brew, prefix, receipt, state, env, folder, *, bootloader=False):
     if receipt["source"]["spec"] != "head":
         raise Stop("PM5 needs a supported HEAD client; review the selected channel before flashing.")
     revision = receipt["source"].get("scm_revision", "")
@@ -671,21 +763,23 @@ def firmware_image(brew, prefix, receipt, state, env, folder):
             raise Stop("PM5 firmware checkout does not match the client revision.")
         if run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=source, env=env).strip():
             raise Stop("The fresh PM5 firmware checkout is not clean.")
-        print("Building PM5 main firmware from the installed client's exact revision…", flush=True)
-        build = run(["make", "-j{}".format(min(os.cpu_count() or 2, 8)), "fullimage",
+        print("Building PM5 firmware from the installed client's exact revision…", flush=True)
+        targets = ["bootrom", "fullimage"] if bootloader else ["fullimage"]
+        build = run(["make", "-j{}".format(min(os.cpu_count() or 2, 8)), *targets,
                      "PLATFORM=PM5", "PLATFORM_EXTRAS=BWM", "BREW_PREFIX={}".format(prefix)],
                     cwd=source, env=env, timeout=1800)
         (folder / "firmware-build.txt").write_text(build)
         destination = folder / "fullimage.elf"
         shutil.copy2(source / "armsrc" / "obj" / "fullimage.elf", destination)
+        if bootloader:
+            shutil.copy2(source / "bootrom" / "obj" / "bootrom.elf", folder / "bootrom.elf")
     return destination
 
 
 def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg=None):
     backup_keg = backup_keg or keg
+    pm5 = device["model"] == "PM5"
     bootloader = getattr(args, "bootloader", False)
-    if bootloader and device["model"] != "RDV4":
-        raise Stop("--bootloader currently supports RDV4 only; review the PM5 bootloader separately.")
     receipt = read_json(keg / "INSTALL_RECEIPT.json")
     if "--with-blueshark" not in receipt.get("used_options", []):
         raise Stop("This client was not built with Blueshark support; review its installation first.")
@@ -730,6 +824,16 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
     print("Connected: {}. Client: {}. Firmware: {}.".format(
         device["model"], keg.name, "matches client" if matches else "needs synchronization"))
     main_needed = upgrade or not matches
+    bootloader = bootloader or upgrade or backup_keg != keg or not matching_versions(before, "Bootrom")
+    print("Bootloader: {}.".format("update with selected client" if bootloader else "matches client"))
+    if pm5:
+        bundled_fpga = fpga_image(keg)
+        running_fpga = fpga_usercode(before)
+        fpga_pending = bundled_fpga["usercode"] != running_fpga
+        print("FPGA: running 0x{:08X}; bundled 0x{:08X} ({}).".format(running_fpga,
+            bundled_fpga["usercode"], "update needed" if fpga_pending else "matches"))
+    else:
+        fpga_pending = False
     current_bwm = probe_bwm(backup_keg / "bin" / "proxmark3", port) if device["model"] == "PM5" else None
     bwm_pending = False
     if current_bwm:
@@ -742,21 +846,17 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             print("The BWM target will be checked again against the updated client's bundled image.")
     elif device["model"] == "PM5":
         print("No responsive BWM detected; no module firmware will be written.")
-    if not main_needed and not bwm_pending and not bootloader:
-        print("The client/main firmware are current and no BWM update is needed.")
+    if not main_needed and not bwm_pending and not bootloader and not fpga_pending:
+        print("All checked components match the selected client; nothing needs updating.")
         return
     if bootloader:
-        print("Plan: update the RDV4 bootloader alone if needed, restart and verify it, then synchronize main firmware.")
+        print("Plan: synchronize the {} bootloader first, restart and verify it.".format(device["model"]))
     if main_needed:
         print("Plan: {} the client and synchronize {} main firmware.".format(
             "update" if upgrade else "keep", device["model"]))
-    elif bwm_pending:
-        print("Plan: update the BWM only; keep the client and main firmware.")
-    if device["model"] == "PM5":
-        print("A detected older BWM is updated from the selected client's bundled image. "
-              "Bootloader and FPGA updates remain separate.")
-    elif not bootloader:
-        print("Bootloader updates are opt-in: use --bootloader for a bootloader-first update.")
+    if pm5:
+        print("Plan: synchronize PM5 FPGA and detected BWM with the selected client, skipping matching images. "
+              "The script will prompt for a power cycle only if needed to load the new FPGA image.")
     if args.check:
         return
     confirm("Back up this setup and proceed with the update?")
@@ -810,11 +910,17 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             flags = receipt.get("used_options", [])
             if "--with-blueshark" not in flags or any(flag in flags for flag in ("--with-generic", "--with-small")):
                 raise Stop("Updated client has an unexpected RDV4/Blueshark build configuration.")
-        # Validate both images before starting either flash operation.
+        # Validate every target before starting any flash operation.
+        if pm5:
+            target_fpga = fpga_image(active)
+            if target_fpga["usercode"] != running_fpga:
+                manifest["fpga"] = prepare_fpga(target_fpga, running_fpga, keg, folder)
+            manifest["fpga_target_usercode"] = target_fpga["usercode"]
+        if pm5 and (main_needed or bootloader):
+            image = firmware_image(brew, prefix, receipt, state, env, folder, bootloader=bootloader)
+            load_segments(image, device)
         if main_needed:
-            if device["model"] == "PM5":
-                image = firmware_image(brew, prefix, receipt, state, env, folder)
-            else:
+            if not pm5:
                 image = folder / "fullimage.elf"
                 shutil.copy2(active / "share" / "proxmark3" / "firmware" / "fullimage.elf", image)
             segments = load_segments(image, device)
@@ -823,7 +929,8 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         if bootloader:
             boot_image = folder / "bootrom.elf"
-            shutil.copy2(active / "share/proxmark3/firmware/bootrom.elf", boot_image)
+            if not pm5:
+                shutil.copy2(active / "share/proxmark3/firmware/bootrom.elf", boot_image)
             boot_segments = load_segments(boot_image, device, bootloader=True)
             port = update_bootloader(client, old_client, wrapper, port, device, folder, manifest,
                                      boot_image, boot_segments)
@@ -866,6 +973,8 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             raise Stop("Post-update device identity or firmware version did not match.")
         if device["model"] == "RDV4":
             require_blueshark(after)
+        if not matching_versions(after, "Bootrom"):
+            raise Stop("Bootloader still does not match the selected client.")
         (folder / "after-version.txt").write_text(after)
         read_flash(client, port, folder / "main-after.bin", device["bytes"])
         verify_readback(folder / "main-after.bin", segments, device["bytes"])
@@ -875,13 +984,26 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             raise Stop("Bootloader bytes changed unexpectedly; retain the recovery backup.")
         manifest["main_verified"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        print("Client and main firmware verified. Backup: {}".format(folder))
+        print("Client and processor firmware verified. Backup: {}".format(folder))
+        if manifest.get("fpga"):
+            port = update_fpga(client, wrapper, port, device, folder, manifest)
         if manifest.get("bwm"):
             port = update_bwm(client, wrapper, port, device, folder, manifest)
+        if pm5:
+            final = device_version(client, port)
+            if (identify(final) != device or not matching_versions(final)
+                    or not matching_versions(final, "Bootrom")
+                    or fpga_usercode(final) != manifest["fpga_target_usercode"]):
+                raise Stop("Final PM5 component verification failed; retain the recovery backup.")
+            if current_bwm:
+                final_bwm = probe_bwm(client, port)
+                if not final_bwm or bwm_needs_update(final_bwm["version"], bwm_image(active)["version"]):
+                    raise Stop("Final BWM version verification failed.")
+            (folder / "final-version.txt").write_text(final)
         manifest["verified"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     except BaseException:
-        if host_changed and not flash_started and not manifest.get("bwm", {}).get("flash_started") and not manifest.get("bootloader", {}).get("flash_started"):
+        if host_changed and not flash_started and not manifest.get("bwm", {}).get("flash_started") and not manifest.get("bootloader", {}).get("flash_started") and not manifest.get("fpga", {}).get("flash_started"):
             try:
                 link_client(brew, keg, env)
                 run([old_client, "--incognito", "--version"], env=env)
@@ -889,13 +1011,14 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             except Stop:
                 print("Previous-client recovery needs review. Backup: {}".format(folder), file=sys.stderr)
                 raise
-        elif flash_started or manifest.get("bwm", {}).get("flash_started") or manifest.get("bootloader", {}).get("flash_started"):
+        elif flash_started or any(manifest.get(part, {}).get("flash_started") for part in ("bwm", "bootloader", "fpga")):
             print("Kept the selected client and archived backup client for firmware recovery. Backup, images and logs: {}. "
                   "Do not restore only the old client. A failed BWM update must be reviewed "
                   "separately; do not power-cycle during an erase.".format(folder), file=sys.stderr)
         raise
     finally:
         run([brew, "pin", FORMULA], env=env)
+    print("All selected components verified. Backup: {}".format(folder), flush=True)
     try:
         rotate_backups(folder, device)
     except (OSError, Stop) as exc:
@@ -905,7 +1028,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="identify the device and report updates without installing or flashing")
-    parser.add_argument("--bootloader", action="store_true", help="RDV4 only: update bootloader alone if needed, restart and verify, then update main firmware")
+    parser.add_argument("--bootloader", action="store_true", help="compatibility option; bootloaders are now checked by default")
     args = parser.parse_args(argv)
     os.umask(0o077)
     if sys.platform != "darwin":
