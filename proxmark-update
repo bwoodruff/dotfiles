@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -349,7 +350,7 @@ def update_bwm(client, wrapper, port, device, folder, manifest):
     # retries and lost finalize ACK. Do not kill it or add another retry/reset loop.
     with uninterrupted_flash():
         try:
-            log = command(client, port, "hw bwm upgrade --delay 20 -f " + json.dumps(str(image)), timeout=None, live_log=folder / "bwm-update.txt")
+            log = command(client, port, "pm5 bwm upgrade --delay 20 -f " + json.dumps(str(image)), timeout=None, live_log=folder / "bwm-update.txt")
         except Stop as exc:
             log = getattr(exc, "output", str(exc))  # Reset may drop the client; verify it.
     (folder / "bwm-update.txt").write_text(log)
@@ -518,27 +519,41 @@ def prepare_fpga(target, running, keg, folder):
     return record
 
 
+def fpga_upload_succeeded(output):
+    return bool(re.search(r"FPGA firmware upgrade successful\b", output))
+
+
 def update_fpga(client, wrapper, port, device, folder, manifest):
     record = manifest["fpga"]
     require_idle(port)
     before = device_version(client, port)
-    if (identify(before) != device or not matching_versions(before)
-            or fpga_usercode(before) != record["before_usercode"]):
+    if identify(before) != device or not matching_versions(before):
         raise Stop("Device or firmware changed before the FPGA update.")
-    image = folder / "fpga-target.bin"
-    if (digest(image) != record["target_sha256"]
-            or hashlib.sha512(image.read_bytes()).hexdigest() != record["target_sha512"]):
-        raise Stop("The saved FPGA update image changed; refusing to flash it.")
-    confirm("Update the PM5 FPGA flash? Keep top USB connected; the BWM can stay attached.")
-    record["flash_started"] = True
-    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print("Writing FPGA flash; keep USB connected. Interrupts are disabled during flashing…", flush=True)
-    with uninterrupted_flash():
-        output = command(client, port, "hw fpga config -f " + json.dumps(str(image)),
-                         timeout=None, live_log=folder / "fpga-update.txt")
-    if "FPGA configuration successfully!" not in output:
-        raise Stop("FPGA upload did not report success; keep USB connected and review fpga-update.txt.")
-    port, after = wait_for_main(client, wrapper, device)
+    if record.get("update_method") == "main-flash":
+        # The native flasher returns OS success even if its FPGA step failed or
+        # was skipped. Verify it ourselves, and never issue a duplicate upload.
+        after = before
+        if (fpga_usercode(after) != record["target_usercode"]
+                and not fpga_upload_succeeded((folder / "flash.txt").read_text())):
+            raise Stop("The main flasher did not complete the FPGA update; keep USB connected "
+                       "and review flash.txt. No second FPGA write was attempted.")
+    else:
+        if fpga_usercode(before) != record["before_usercode"]:
+            raise Stop("Device or firmware changed before the FPGA update.")
+        image = folder / "fpga-target.bin"
+        if (digest(image) != record["target_sha256"]
+                or hashlib.sha512(image.read_bytes()).hexdigest() != record["target_sha512"]):
+            raise Stop("The saved FPGA update image changed; refusing to flash it.")
+        confirm("Update the PM5 FPGA flash? Keep top USB connected; the BWM can stay attached.")
+        record["flash_started"] = True
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print("Writing FPGA flash; keep USB connected. Interrupts are disabled during flashing…", flush=True)
+        with uninterrupted_flash():
+            output = command(client, port, "pm5 fpga upgrade -f " + json.dumps(str(image)),
+                             timeout=None, live_log=folder / "fpga-update.txt")
+        if not fpga_upload_succeeded(output):
+            raise Stop("FPGA upload did not report success; keep USB connected and review fpga-update.txt.")
+        port, after = wait_for_main(client, wrapper, device)
     record["power_cycle_required"] = fpga_usercode(after) != record["target_usercode"]
     if record["power_cycle_required"]:
         confirm("FPGA upload finished but the old image is still reported. Hold the yellow button "
@@ -588,13 +603,13 @@ def install_lock():
         lock.rmdir()
 
 
-def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
+def runtime_kegs(prefix, keg, extra_kegs=()):
     queue, kegs = [keg] + list(extra_kegs), set()
     while queue:
         current = queue.pop().resolve()
         if current in kegs:
             continue
-        if not current.is_relative_to(prefix / "Cellar"):
+        if not current.is_relative_to((prefix / "Cellar").resolve()):
             raise Stop("A runtime dependency is outside Homebrew's Cellar.")
         kegs.add(current)
         for dep in read_json(current / "INSTALL_RECEIPT.json").get("runtime_dependencies", []):
@@ -602,6 +617,12 @@ def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
             if not target.exists():
                 raise Stop("A runtime dependency is missing: {}".format(target))
             queue.append(target)
+    return sorted(kegs)
+
+
+def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
+    prefix = prefix.resolve()
+    kegs = runtime_kegs(prefix, keg, extra_kegs)
     archive = folder / "client-and-runtime.tar.gz"
     with tarfile.open(archive, "w:gz", dereference=False) as handle:
         for current in sorted(kegs):
@@ -628,8 +649,126 @@ def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
         "FPGA updates save validated bundled target/recovery images when available, not a flash dump.\n"
         "BWM updates save bwm-target.bin and, when available, bwm-before.bin: verified\n"
         "bundled images, not a raw dump of ESP flash or its Wi-Fi/BLE settings.\n"
-        "Use a matching client and hw bwm upgrade over USB for BWM image recovery.\n")
+        "Use a matching client's BWM upgrade command over USB for BWM image recovery\n"
+        "(pm5 bwm upgrade, or hw bwm upgrade with an archived older client).\n")
     return manifest
+
+
+def archive_matches_live(archive, prefix, kegs):
+    """Compare archived paths, permissions, links and file contents with the live kegs."""
+    prefix = prefix.resolve()
+    expected = {str(path.relative_to(prefix)) for keg in kegs
+                for path in [keg, *keg.rglob("*")]}
+    with tarfile.open(archive, "r:gz") as handle:
+        seen = set()
+        for member in handle:
+            if member.name not in expected or member.name in seen:
+                return False
+            seen.add(member.name)
+            path = prefix / member.name
+            mode = path.lstat().st_mode
+            if stat.S_IMODE(mode) != member.mode:
+                return False
+            if member.issym():
+                if not path.is_symlink() or os.readlink(path) != member.linkname:
+                    return False
+            elif member.isdir():
+                if not stat.S_ISDIR(mode):
+                    return False
+            elif member.isfile() or member.islnk():
+                if not stat.S_ISREG(mode):
+                    return False
+                with handle.extractfile(member) as data:
+                    checksum = hashlib.sha256()
+                    for block in iter(lambda: data.read(1024 * 1024), b""):
+                        checksum.update(block)
+                if checksum.hexdigest() != digest(path):
+                    return False
+            else:
+                return False
+        return seen == expected
+
+
+def recovery_backup(prefix, keg, backup_keg, root, device, before, port, components):
+    """Reuse a content-identical local backup; retain previous attempt logs separately."""
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    old_client = backup_keg / "bin/proxmark3"
+    print("Reading and verifying processor flash before checking for an existing backup…", flush=True)
+    with tempfile.TemporaryDirectory(prefix="proxmark-backup-") as temporary:
+        memory, verify = Path(temporary) / "main-before.bin", Path(temporary) / "main-before-verify.bin"
+        read_flash(old_client, port, memory, device["bytes"])
+        read_flash(old_client, port, verify, device["bytes"])
+        checksum = digest(memory)
+        if checksum != digest(verify):
+            raise Stop("The two independent processor-flash backups differ; nothing was updated.")
+        kegs = runtime_kegs(prefix, keg, (backup_keg,) if backup_keg != keg else ())
+        pattern = re.compile(r"[0-9]{8}T[0-9]{6}Z-" + re.escape(device["model"]) + r"-manual-update")
+        for candidate in sorted(root.iterdir(), reverse=True):
+            if not pattern.fullmatch(candidate.name) or candidate.is_symlink() or not candidate.is_dir():
+                continue
+            metadata = candidate / "manifest.json"
+            if metadata.is_symlink():
+                continue
+            try:
+                manifest = read_json(metadata)
+                saved_components = manifest.get("backup_components")
+                if saved_components is None and device["model"] == "RDV4":
+                    saved_components = {}  # Older RDV4 backups already contain all compared firmware.
+                if saved_components is None and manifest.get("bwm", {}).get("before_version"):
+                    saved_components = {"fpga": fpga_usercode((candidate / "before-version.txt").read_text()),
+                                        "bwm": manifest["bwm"]["before_version"]}
+                if (manifest.get("device") != device or manifest.get("homebrew_prefix") != str(prefix.resolve())
+                        or manifest.get("client_keg") != str(keg)
+                        or manifest.get("backup_client_keg", str(keg)) != str(backup_keg)
+                        or manifest.get("runtime_kegs") != [str(k) for k in kegs]
+                        or manifest.get("main_before_sha256") != checksum
+                        or saved_components != components):
+                    continue
+                archive = candidate / "client-and-runtime.tar.gz"
+                saved = candidate / "main-before.bin"
+                if (archive.is_symlink() or saved.is_symlink()
+                        or digest(saved) != checksum or digest(archive) != manifest["archive_sha256"]
+                        or not archive_matches_live(archive, prefix, kegs)):
+                    continue
+            except (OSError, ValueError, KeyError, AttributeError, tarfile.TarError, Stop):
+                continue  # An incomplete/corrupt backup cannot replace a fresh one.
+            # Archive the earlier attempt's metadata and logs, without duplicating the backup.
+            history = candidate / "attempts"
+            if history.is_symlink():
+                raise Stop("Backup attempt history must be a local directory.")
+            history.mkdir(exist_ok=True, mode=0o700)
+            attempt = Path(tempfile.mkdtemp(prefix="previous-", dir=history))
+            (attempt / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            keep = {"attempts", "manifest.json", "client-and-runtime.tar.gz", "main-before.bin",
+                    "main-before-verify.bin", "before-version.txt", "client-receipt.json",
+                    "proxmark3.rb", "RESTORE.txt"}
+            for artifact in candidate.iterdir():
+                if artifact.name not in keep:
+                    shutil.move(str(artifact), attempt / artifact.name)
+            keys = ("homebrew_prefix", "client_keg", "device", "archive_sha256", "runtime_kegs",
+                    "backup_client_keg", "main_before_sha256", "backup_components")
+            manifest = {key: manifest[key] for key in keys if key in manifest}
+            manifest.update(backup_client_keg=str(backup_keg), backup_components=components)
+            (candidate / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            print("Reusing matching recovery backup: {}".format(candidate), flush=True)
+            return candidate, manifest
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        folder = root / (stamp + "-" + device["model"] + "-manual-update")
+        folder.mkdir(mode=0o700)
+        print("Recovery backup: {}".format(folder), flush=True)
+        print("Backing up the client and runtime libraries…", flush=True)
+        manifest = (snapshot(prefix, keg, folder, device, before, (backup_keg,))
+                    if backup_keg != keg else snapshot(prefix, keg, folder, device, before))
+        manifest.update(backup_client_keg=str(backup_keg), main_before_sha256=checksum,
+                        backup_components=components)
+        shutil.copy2(memory, folder / memory.name)
+        shutil.copy2(verify, folder / verify.name)
+        if backup_keg != keg:
+            with (folder / "RESTORE.txt").open("a") as instructions:
+                instructions.write("The original device firmware requires matching client " + str(backup_keg)
+                                   + "; that client and its resolved runtime kegs are also archived.\n")
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        return folder, manifest
 
 
 def rotate_backups(folder, device):
@@ -861,25 +1000,10 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         return
     confirm("Back up this setup and proceed with the update?")
     state = Path.home() / "Applications" / "proxmark"
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    folder = state / "backups" / (stamp + "-" + device["model"] + "-manual-update")
-    folder.mkdir(parents=True, mode=0o700)
-    print("Recovery backup: {}".format(folder), flush=True)
-    print("Backing up the client, runtime libraries and processor flash…", flush=True)
-    manifest = (snapshot(prefix, keg, folder, device, before, (backup_keg,))
-                if backup_keg != keg else snapshot(prefix, keg, folder, device, before))
-    manifest["backup_client_keg"] = str(backup_keg)
-    if backup_keg != keg:
-        with (folder / "RESTORE.txt").open("a") as instructions:
-            instructions.write("The original device firmware requires matching client " + str(backup_keg)
-                               + "; that client and its resolved runtime kegs are also archived.\n")
+    folder, manifest = recovery_backup(prefix, keg, backup_keg, state / "backups", device, before, port,
+                                       {"fpga": running_fpga, "bwm": current_bwm["version"] if current_bwm else None}
+                                       if pm5 else {})
     old_client = backup_keg / "bin" / "proxmark3"
-    read_flash(old_client, port, folder / "main-before.bin", device["bytes"])
-    read_flash(old_client, port, folder / "main-before-verify.bin", device["bytes"])
-    if digest(folder / "main-before.bin") != digest(folder / "main-before-verify.bin"):
-        raise Stop("The two independent processor-flash backups differ; nothing was updated.")
-    manifest["main_before_sha256"] = digest(folder / "main-before.bin")
-    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     flash_started, host_changed = False, False
     try:
         if upgrade:
@@ -916,6 +1040,12 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             if target_fpga["usercode"] != running_fpga:
                 manifest["fpga"] = prepare_fpga(target_fpga, running_fpga, keg, folder)
             manifest["fpga_target_usercode"] = target_fpga["usercode"]
+        # The normal update has already selected the current Homebrew client.
+        # PM5 main flashes now include the native FPGA update by default.
+        native_fpga = pm5 and main_needed
+        if native_fpga and manifest.get("fpga"):
+            manifest["fpga"]["update_method"] = "main-flash"
+            print("The main flasher will also update the FPGA; its usercode will be verified afterward.", flush=True)
         if pm5 and (main_needed or bootloader):
             image = firmware_image(brew, prefix, receipt, state, env, folder, bootloader=bootloader)
             load_segments(image, device)
@@ -937,7 +1067,8 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         if main_needed:
             if device["model"] == "PM5":
                 confirm("Keep the PM5 connected through the top USB-C port by the yellow button. "
-                        "The BWM can stay attached. Ready to write the main firmware?")
+                        "The BWM can stay attached. Ready to write the main firmware{}?".format(
+                            " and FPGA" if native_fpga and manifest.get("fpga") else ""))
             else:
                 confirm("Keep this RDV4 connected by USB. Ready to write its main firmware?")
             port = usb_port(wrapper)
@@ -950,11 +1081,19 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
                 raise Stop("The connected device changed; refusing to flash.")
             flash_started = True
             manifest["flash_started"] = True
+            if native_fpga and manifest.get("fpga"):
+                manifest["fpga"]["flash_started"] = True
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            print("Writing main firmware; keep USB connected. Interrupts are disabled during flashing…", flush=True)
+            print("Writing main firmware{}; keep USB connected. Interrupts are disabled during flashing…".format(
+                " and FPGA" if native_fpga and manifest.get("fpga") else ""), flush=True)
+            flash_args = [client, "--incognito", "--flush", "-p", port, "--flash", "--image", image]
+            if native_fpga and not manifest.get("fpga"):
+                flash_args.append("--no-fpga")
             with uninterrupted_flash():
-                log = run([client, "--incognito", "--flush", "-p", port, "--flash", "--image", image],
-                          timeout=None, live_log=folder / "flash.txt")
+                # Native FPGA lookup searches the working directory. Use only
+                # the selected client's already validated resource directory.
+                log = run(flash_args, timeout=None, live_log=folder / "flash.txt",
+                          **({"cwd": active / "share/proxmark3/resources"} if native_fpga else {}))
             (folder / "flash.txt").write_text(log)
             port = None
             for _ in range(20):

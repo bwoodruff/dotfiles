@@ -485,6 +485,158 @@ class BackupRotation(unittest.TestCase):
         self.assertTrue(oldest.exists())
 
 
+class BackupReuse(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.prefix = self.root / "brew"
+        self.keg = self.prefix / "Cellar/proxmark3/HEAD-test"
+        self.dep = self.prefix / "Cellar/readline/1.0"
+        self.backups = self.root / "backups"
+        self.recipe = self.root / "proxmark3.rb"
+        self.recipe.write_text("recipe")
+        for path in (self.keg, self.dep):
+            (path / "bin").mkdir(parents=True)
+            (path / "bin/tool").write_bytes(b"executable")
+            (path / "bin/tool").chmod(0o755)
+            (path / "bin/link").symlink_to("tool")
+            (path / "INSTALL_RECEIPT.json").write_text(json.dumps({"source":{"path":str(self.recipe)},
+                "runtime_dependencies":[{"full_name":"readline"}] if path == self.keg else []}))
+        (self.prefix / "opt").mkdir()
+        (self.prefix / "opt/readline").symlink_to(self.dep)
+        self.device = updater.identify(VERSION)
+        self.memory = b"firmware"
+        self.components = {"fpga":0x1234,"bwm":"V5"}
+        self.count = 0
+        self.reads = []
+
+    def backup(self, *, disagree=False):
+        self.count += 1
+        def read(client, port, destination, size):
+            self.reads.append(destination.name)
+            destination.write_bytes(self.memory + (b"different" if disagree and "verify" in destination.name else b""))
+        with patch.object(updater, "read_flash", side_effect=read), patch.object(updater, "datetime") as clock:
+            clock.now.return_value.strftime.return_value = "202612{:02d}T120000Z".format(self.count)
+            return updater.recovery_backup(self.prefix, self.keg, self.keg, self.backups,
+                                           self.device, VERSION, "usb", self.components)
+
+    def test_identical_retry_reuses_one_archive_and_preserves_previous_attempt(self):
+        folder, manifest = self.backup()
+        original = (folder / "client-and-runtime.tar.gz").read_bytes()
+        manifest.update(verified=True, main_verified=True, fpga={"flash_started":True,"verified":True})
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        (folder / "flash.txt").write_text("previous attempt")
+        with patch.object(updater, "snapshot", wraps=updater.snapshot) as snapshot:
+            reused, metadata = self.backup()
+        self.assertEqual(reused, folder)
+        snapshot.assert_not_called()
+        self.assertEqual(len(list(self.backups.iterdir())), 1)
+        self.assertEqual((folder / "client-and-runtime.tar.gz").read_bytes(), original)
+        self.assertNotIn("verified", metadata)
+        self.assertNotIn("fpga", metadata)
+        histories = list((folder / "attempts").iterdir())
+        self.assertEqual(len(histories), 1)
+        self.assertTrue(updater.read_json(histories[0] / "manifest.json")["verified"])
+        self.assertEqual((histories[0] / "flash.txt").read_text(), "previous attempt")
+        self.assertEqual(self.reads, ["main-before.bin", "main-before-verify.bin"] * 2)
+
+    def test_changed_client_or_dependency_content_requires_new_backup(self):
+        for keg in (self.keg, self.dep):
+            with self.subTest(keg=keg):
+                before, _ = self.backup()
+                tool = keg / "bin/tool"
+                tool.write_bytes(tool.read_bytes() + b"change")
+                after, _ = self.backup()
+                self.assertNotEqual(before, after)
+
+    def test_added_file_permissions_and_symlink_changes_require_new_backup(self):
+        before, _ = self.backup()
+        (self.dep / "added").write_bytes(b"new")
+        added, _ = self.backup()
+        self.assertNotEqual(before, added)
+        (self.dep / "bin/tool").chmod(0o700)
+        chmod, _ = self.backup()
+        self.assertNotEqual(added, chmod)
+        link = self.dep / "bin/link"
+        link.unlink();link.symlink_to("../added")
+        changed, _ = self.backup()
+        self.assertNotEqual(chmod, changed)
+
+    def test_changed_processor_fpga_or_bwm_requires_new_backup(self):
+        before, _ = self.backup()
+        self.memory += b"changed"
+        main, _ = self.backup()
+        self.assertNotEqual(before, main)
+        self.components["fpga"] += 1
+        fpga, _ = self.backup()
+        self.assertNotEqual(main, fpga)
+        self.components["bwm"] = "V6"
+        bwm, _ = self.backup()
+        self.assertNotEqual(fpga, bwm)
+
+    def test_corrupted_archive_or_flash_cannot_be_reused(self):
+        for filename in ("client-and-runtime.tar.gz", "main-before.bin"):
+            with self.subTest(filename=filename):
+                before, _ = self.backup()
+                (before / filename).write_bytes(b"corrupt")
+                after, _ = self.backup()
+                self.assertNotEqual(before, after)
+
+    def test_missing_or_unreadable_metadata_requires_new_backup(self):
+        before, _ = self.backup()
+        (before / "manifest.json").write_text("invalid JSON")
+        after, _ = self.backup()
+        self.assertNotEqual(before, after)
+        (after / "manifest.json").unlink()
+        final, _ = self.backup()
+        self.assertNotEqual(after, final)
+
+    def test_disagreeing_flash_reads_stop_before_creating_or_reusing_backup(self):
+        folder, _ = self.backup()
+        manifest = (folder / "manifest.json").read_bytes()
+        with self.assertRaisesRegex(updater.Stop, "independent processor-flash backups differ"):
+            self.backup(disagree=True)
+        self.assertEqual((folder / "manifest.json").read_bytes(), manifest)
+        self.assertEqual(len(list(self.backups.iterdir())), 1)
+
+    def test_unchanged_hardlinks_are_compared_by_content(self):
+        updater.os.link(self.dep / "bin/tool", self.dep / "bin/hardlink")
+        folder, _ = self.backup()
+        reused, _ = self.backup()
+        self.assertEqual(folder, reused)
+
+    def test_legacy_rdv4_backup_is_reused_without_new_component_metadata(self):
+        self.device = dict(self.device, model="RDV4")
+        self.components = {}
+        folder, manifest = self.backup()
+        del manifest["backup_components"]
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        reused, metadata = self.backup()
+        self.assertEqual(reused, folder)
+        self.assertEqual(metadata["backup_components"], {})
+
+    def test_legacy_pm5_backup_requires_recorded_component_versions(self):
+        folder, manifest = self.backup()
+        del manifest["backup_components"]
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        new, _ = self.backup()
+        self.assertNotEqual(folder, new)
+        # If the older updater recorded the BWM version, the before-version
+        # transcript supplies the other missing component (FPGA usercode).
+        manifest["bwm"] = {"before_version":"V5"}
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        (new / "manifest.json").unlink()
+        reused, _ = self.backup()
+        self.assertEqual(reused, folder)
+
+    def test_another_device_cannot_reuse_the_backup(self):
+        before, _ = self.backup()
+        self.device = dict(self.device, id="another device")
+        after, _ = self.backup()
+        self.assertNotEqual(before, after)
+
+
 class TransactionGuards(unittest.TestCase):
     def setUp(self):
         # Existing main-firmware transaction cases model a PM5 without a BWM.
@@ -609,7 +761,7 @@ class TransactionGuards(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(updater.Path, "home", return_value=self.home))
             stack.enter_context(patch.object(updater, "read_json", side_effect=lambda path:
-                self.receipt if path.parent == self.keg else read_json(path) if reuse else next_receipt))
+                self.receipt if path.parent.resolve() == self.keg.resolve() else read_json(path) if reuse else next_receipt))
             stack.enter_context(patch.object(updater, "run", side_effect=run))
             stack.enter_context(patch.object(updater, "confirm"))
             stack.enter_context(patch.object(updater, "snapshot", return_value={}))
@@ -644,7 +796,8 @@ class TransactionGuards(unittest.TestCase):
 
 
 class BwmTransactions(unittest.TestCase):
-    def exercise(self, *, check=False, client_upgrade=False, failed=False, current=False, soc=79, disconnected=False):
+    def exercise(self, *, check=False, client_upgrade=False, failed=False, current=False, soc=79,
+                 disconnected=False):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary)
             prefix = root / "brew"
@@ -687,7 +840,7 @@ class BwmTransactions(unittest.TestCase):
                     return VERSION
                 if text == "hw status":
                     return NEW_BWM if uploaded else OLD_BWM.replace("79 %", str(soc) + " %" if soc is not None else "unknown")
-                if text.startswith("hw bwm upgrade "):
+                if text.startswith("pm5 bwm upgrade "):
                     uploaded = True
                     if disconnected:
                         error = updater.Stop("USB link dropped during reset")
@@ -762,7 +915,7 @@ class BwmTransactions(unittest.TestCase):
         self.assertIsNone(result["error"])
         self.assertFalse(result["built"])
         self.assertFalse(any("--flash" in call for call in result["calls"]))
-        uploads = [(command, timeout) for command, timeout in result["commands"] if command.startswith("hw bwm upgrade ")]
+        uploads = [(command, timeout) for command, timeout in result["commands"] if command.startswith("pm5 bwm upgrade ")]
         self.assertEqual(len(uploads), 1)
         self.assertIn("--delay 20", uploads[0][0])
         self.assertIsNone(uploads[0][1])
@@ -778,6 +931,13 @@ class BwmTransactions(unittest.TestCase):
         self.assertTrue(result["new_client"])
         self.assertEqual(result["manifest"]["bwm"]["target_version"], "V5")
         self.assertTrue(result["manifest"]["verified"])
+
+    def test_bwm_only_update_uses_renamed_command_with_new_client(self):
+        result = self.exercise()
+        self.assertIsNone(result['error'])
+        self.assertTrue(result['manifest']['bwm']['verified'])
+        self.assertFalse(any('--flash' in call for call in result['calls']))
+        self.assertTrue(any(text.startswith('pm5 bwm upgrade --delay 20 -f ') for text,_ in result['commands']))
 
     def test_failed_bwm_keeps_verified_main_and_client_without_pruning(self):
         result = self.exercise(client_upgrade=True, failed=True)
@@ -803,7 +963,7 @@ class BwmTransactions(unittest.TestCase):
         self.assertTrue(result["manifest"]["bwm"]["verified"])
         self.assertTrue(result["log"].startswith("start of OTA\n"))
         self.assertGreater(len(result["log"]), 6000)
-        self.assertEqual(sum(command.startswith("hw bwm upgrade ") for command, _ in result["commands"]), 1)
+        self.assertEqual(sum(command.startswith("pm5 bwm upgrade ") for command, _ in result["commands"]), 1)
 
     def test_usb_bwm_updates_accept_low_or_unknown_battery_without_extra_power_queries(self):
         for soc in (1, None):
@@ -812,7 +972,7 @@ class BwmTransactions(unittest.TestCase):
                 self.assertIsNone(result["error"])
                 self.assertTrue(result["manifest"]["bwm"]["verified"])
                 self.assertEqual(result["manifest"]["bwm"]["battery_soc_before"], soc)
-                self.assertEqual(sum(command.startswith("hw bwm upgrade ") for command, _ in result["commands"]), 1)
+                self.assertEqual(sum(command.startswith("pm5 bwm upgrade ") for command, _ in result["commands"]), 1)
                 self.assertFalse(any(command.startswith("hw bwm autooff") for command, _ in result["commands"]))
 
 
@@ -1001,7 +1161,7 @@ class Pm5Components(unittest.TestCase):
     def exercise(self, *, check=False, boot_old=True, fpga_old=True, main_old=False,
                  client_upgrade=False, bwm_old=False, bad_boot=False, bad_main=False, bad_fpga=False,
                  wrong_fpga_after_cycle=False, changed_after_cycle=False, upload_failure=False,
-                 requires_power_cycle=False):
+                 requires_power_cycle=False, native_skipped=False):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary).resolve()
             prefix = root / 'brew'
@@ -1033,6 +1193,15 @@ class Pm5Components(unittest.TestCase):
             state={'boot':not boot_old,'main':not (main_old or client_upgrade),
                    'fpga_code':0x1111 if fpga_old else 0x1234,'uploaded':False,'bwm':not bwm_old}
             events=[]
+            standalone_uploads=[]
+
+            def upload_fpga():
+                events.append('fpga');state['uploaded']=True
+                if upload_failure:return 'FPGA firmware upgrade failed ( -8 )'
+                if not (requires_power_cycle or wrong_fpga_after_cycle or changed_after_cycle):
+                    state['fpga_code']=0x5678 if client_upgrade else 0x1234
+                return 'FPGA firmware upgrade successful ( 2 s )'
+
             def version(client):
                 output=VERSION if client==old/'bin/proxmark3' and (main_old or client_upgrade) else target
                 os_line=next(line for line in (target if state['main'] else VERSION).splitlines() if line.strip().startswith('OS.'))
@@ -1057,18 +1226,22 @@ class Pm5Components(unittest.TestCase):
                     for offset,data in updater.load_segments(image,updater.identify(VERSION),bootloader=boot):
                         memory[offset:offset+len(data)]=data
                     state['boot' if boot else 'main']=True
+                    if not boot:
+                        self.assertEqual(kwargs['cwd'],active.resolve()/'share/proxmark3/resources')
+                        pending=fpga_old or client_upgrade
+                        self.assertEqual('--no-fpga' in args,not pending)
+                        if pending:
+                            if native_skipped:return 'No answer from the new firmware, FPGA not checked'
+                            return upload_fpga()
                 return ''
             def command(client,port,text,**kwargs):
                 if text=='hw version':return version(client)
                 if text=='hw status':return NEW_BWM if state['bwm'] else OLD_BWM
-                if text.startswith('hw fpga config -f '):
-                    events.append('fpga');state['uploaded']=True
+                if text.startswith('pm5 fpga upgrade -f '):
+                    standalone_uploads.append(text)
                     self.assertIsNone(kwargs['timeout']);self.assertIn('live_log',kwargs)
-                    if upload_failure:return 'Failed to finish FPGA configuration: -8'
-                    if not (requires_power_cycle or wrong_fpga_after_cycle or changed_after_cycle):
-                        state['fpga_code']=0x5678 if client_upgrade else 0x1234
-                    return 'FPGA configuration successfully! Total time: 2 s'
-                if text.startswith('hw bwm upgrade '):
+                    return upload_fpga()
+                if text.startswith('pm5 bwm upgrade '):
                     events.append('bwm');state['bwm']=True;return 'uploaded'
                 raise AssertionError(text)
             def read_flash(client,port,path,size):
@@ -1113,11 +1286,11 @@ class Pm5Components(unittest.TestCase):
             elif bad_boot or bad_main or bad_fpga:
                 self.assertIsNotNone(error)
                 self.assertFalse(any(e in events for e in ['boot','main','fpga','bwm']))
-            elif wrong_fpga_after_cycle or changed_after_cycle or upload_failure:
+            elif wrong_fpga_after_cycle or changed_after_cycle or upload_failure or native_skipped:
                 self.assertIsNotNone(error);self.assertFalse(manifest.get('verified',False))
                 rotate.assert_not_called();link.assert_not_called()
                 self.assertNotIn('bwm',events)
-                if upload_failure:self.assertNotIn('cycle',events)
+                if upload_failure or native_skipped:self.assertNotIn('cycle',events)
             else:
                 self.assertIsNone(error)
                 self.assertTrue(manifest['verified']);rotate.assert_called_once()
@@ -1140,7 +1313,11 @@ class Pm5Components(unittest.TestCase):
                     if fpga_old:self.assertLess(events.index('fpga'),events.index('bwm'))
                 if main_old:
                     self.assertLess(events.index('bootloader-after.bin'),events.index('main'))
-                    self.assertLess(events.index('main-after.bin'),events.index('fpga'))
+            if (main_old or client_upgrade) and manifest and manifest.get('fpga',{}).get('flash_started'):
+                self.assertEqual(standalone_uploads,[])
+                self.assertEqual(manifest['fpga']['update_method'],'main-flash')
+            if native_skipped or upload_failure:
+                if main_old or client_upgrade:self.assertEqual(standalone_uploads,[])
             if error and manifest:self.assertFalse(manifest.get('verified',False))
 
     def test_current_main_still_updates_older_bootloader_and_fpga_by_default(self):
@@ -1151,6 +1328,33 @@ class Pm5Components(unittest.TestCase):
 
     def test_new_client_fpga_image_is_rechecked_after_homebrew_upgrade(self):
         self.exercise(client_upgrade=True,fpga_old=False)
+
+    def test_native_main_flash_updates_fpga_once_and_verifies_before_bwm(self):
+        self.exercise(main_old=True,bwm_old=True)
+
+    def test_native_flash_uses_upgraded_clients_fpga_and_resource_directory(self):
+        self.exercise(client_upgrade=True,fpga_old=False)
+
+    def test_native_main_flash_opts_out_when_fpga_already_matches(self):
+        self.exercise(main_old=True,fpga_old=False)
+
+    def test_native_fpga_failure_or_skip_cannot_be_hidden_by_successful_main_flash(self):
+        for failure in ['upload_failure','native_skipped']:
+            with self.subTest(failure=failure):
+                self.exercise(main_old=True,bwm_old=True,**{failure:True})
+
+    def test_native_success_with_old_usercode_requests_cycle_without_second_upload(self):
+        self.exercise(main_old=True,requires_power_cycle=True)
+
+    def test_native_wrong_usercode_after_cycle_blocks_success_and_bwm(self):
+        self.exercise(main_old=True,bwm_old=True,wrong_fpga_after_cycle=True)
+
+    def test_fpga_only_update_uses_modern_command_without_reflashing_main(self):
+        self.exercise(boot_old=False)
+
+    def test_current_upload_success_message_is_required(self):
+        self.assertTrue(updater.fpga_upload_succeeded('FPGA firmware upgrade successful ( 2 s )'))
+        self.assertFalse(updater.fpga_upload_succeeded('FPGA firmware upgrade failed ( -8 )'))
 
     def test_bootloader_only_does_not_rewrite_current_main_or_fpga(self):
         self.exercise(fpga_old=False)
