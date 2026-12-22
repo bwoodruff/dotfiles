@@ -1273,8 +1273,9 @@ def host_backup(prefix, keg, root, before):
 
 def fleet_summary(device=None):
     print("RDV4/Blueshark, Easy and PM5/BWM firmware is prepared for this client.", flush=True)
-    print(("Only the connected " + device["model"] + " was checked/updated. " if device else "No device was flashed. ")
-          + "Other devices may need a USB update before use; rerun this script with the device connected, including offline.", flush=True)
+    if device:
+        print("Only the connected " + device["model"] + " was checked/updated. "
+              "Other devices may need a USB update before use; rerun this script with the device connected, including offline.", flush=True)
 
 
 def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg=None, *, selected=None):
@@ -1307,8 +1308,8 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
     if device:
         print("Connected: {}. Client: {}. Firmware: {}.".format(
             device["model"], keg.name, "matches client" if matches else "needs synchronization"))
-    else:
-        print("No USB Proxmark connected; preparing the client and all firmware only.", flush=True)
+    elif not args.check:
+        print("Preparing the client and all firmware before checking the USB device.", flush=True)
     main_needed = device is not None and (upgrade or not matches)
     bootloader = device is not None and (bootloader or upgrade or backup_keg != keg or not matching_versions(before, "Bootrom"))
     if device:
@@ -1562,6 +1563,7 @@ def main(argv=None):
             backup_keg, before, device = select_backup_client(keg, port, easy=args.easy)
         else:
             backup_keg, device = keg, None
+            print("No USB Proxmark detected; checking the installed client and prepared firmware only.", flush=True)
             before = run([keg / "bin/proxmark3", "--incognito", "--version"])
         perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg)
     else:
@@ -1574,12 +1576,17 @@ def main(argv=None):
             # client catch up when the connected board already has newer firmware.
             before = run([keg / "bin/proxmark3", "--incognito", "--version"])
             active, offline = perform(args, brew, prefix, wrapper, None, keg, before, None, env)
+            print("Client and firmware ready; checking for a USB Proxmark.", flush=True)
             port = usb_port(wrapper)
             if port:
+                print("USB Proxmark detected at {}. Identifying model and firmware...".format(port), flush=True)
                 require_idle(port)
                 backup_keg, before, device = select_backup_client(active, port, easy=args.easy)
                 perform(args, brew, prefix, wrapper, port, active, before, device, env, backup_keg,
                         selected=(False, None, offline))
+            else:
+                print("No USB Proxmark detected. Client and firmware are prepared; no device was flashed. "
+                      "Connect a device and rerun this script to update it, including offline.", flush=True)
     return 0
 
 

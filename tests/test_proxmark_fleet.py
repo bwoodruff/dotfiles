@@ -1,9 +1,10 @@
 """All-device preparation and offline migration; no device or real Homebrew writes."""
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 import hashlib
+import io
 import json
 import tempfile
 import unittest
@@ -93,6 +94,7 @@ class FleetPreparation(unittest.TestCase):
         self.assertEqual(list((self.state / "firmware").iterdir()), [])
 
     def test_matching_client_without_device_can_prepare_all_models(self):
+        output = io.StringIO()
         calls = []
         def run(args, **kwargs):
             calls.append(args)
@@ -100,12 +102,15 @@ class FleetPreparation(unittest.TestCase):
         with patch.object(updater.Path, "home", return_value=self.root), \
                 patch.object(updater, "run", side_effect=run), \
                 patch.object(updater, "command", side_effect=AssertionError("No device")), \
-                patch.object(updater, "firmware_image", side_effect=self.build):
+                patch.object(updater, "firmware_image", side_effect=self.build), redirect_stdout(output):
             updater.perform(SimpleNamespace(check=False), "brew", self.prefix, "pm3", None,
                             self.keg, "client", None, {})
         self.assertEqual(self.builds, ["PM3GENERIC", "PM5"])
         self.assertTrue(any(args[:2] == ["brew", "update"] for args in calls))
         self.assertFalse((self.state / "backups").exists())
+        self.assertIn("before checking the USB device", output.getvalue())
+        self.assertNotIn("No USB", output.getvalue())
+        self.assertNotIn("No device was flashed", output.getvalue())
 
     def offline_update(self, model):
         self.prepare()
@@ -277,31 +282,44 @@ class FleetPreparation(unittest.TestCase):
         confirm.assert_not_called()
         backup.assert_not_called()
 
-    def test_main_prepares_host_before_identification_then_reuses_that_selection(self):
+    def test_main_reports_usb_presence_after_preparation_and_updates_connected_rdv4(self):
         (self.prefix / "bin").mkdir()
         (self.prefix / "bin/pm3").write_text("wrapper")
-        events = []
-        def run(args, **kwargs):
-            return str(self.prefix) if args[1:] == ["--prefix"] else "before"
-        def perform(*args, **kwargs):
-            events.append("host" if args[7] is None else "device")
-            if args[7] is not None:
-                self.assertEqual(kwargs["selected"], (False, None, False))
-            return self.keg, False
-        def identify(*args, **kwargs):
-            events.append("identify")
-            return self.keg, EASY_NEW, updater.identify(EASY_NEW)
-        with patch.object(updater.shutil, "which", return_value="brew"), \
-                patch.object(updater, "run", side_effect=run), \
-                patch.object(updater, "usb_port", return_value="usb"), \
-                patch.object(updater, "require_idle"), \
-                patch.object(updater, "select_backup_client", side_effect=identify), \
-                patch.object(updater, "install_lock", return_value=nullcontext()), \
-                patch.object(updater, "perform", side_effect=perform), \
-                patch.object(updater.sys.stdin, "isatty", return_value=True), \
-                patch.object(updater.sys.stdout, "isatty", return_value=True):
-            self.assertEqual(updater.main([]), 0)
-        self.assertEqual(events, ["host", "identify", "device"])
+        for connected in (True, False):
+            with self.subTest(connected=connected):
+                events = []
+                output = io.StringIO()
+                def run(args, **kwargs):
+                    return str(self.prefix) if args[1:] == ["--prefix"] else "before"
+                def perform(*args, **kwargs):
+                    events.append("host" if args[7] is None else "device")
+                    if args[7] is not None:
+                        self.assertEqual(args[7]["model"], "RDV4")
+                        self.assertEqual(kwargs["selected"], (False, None, False))
+                    return self.keg, False
+                def identify(*args, **kwargs):
+                    events.append("identify")
+                    return self.keg, RDV4_NEW, updater.identify(RDV4_NEW + RDV4_STATUS)
+                with patch.object(updater.shutil, "which", return_value="brew"), \
+                        patch.object(updater, "run", side_effect=run), \
+                        patch.object(updater, "usb_port", return_value="usb" if connected else None), \
+                        patch.object(updater, "require_idle"), \
+                        patch.object(updater, "select_backup_client", side_effect=identify), \
+                        patch.object(updater, "install_lock", return_value=nullcontext()), \
+                        patch.object(updater, "perform", side_effect=perform), \
+                        patch.object(updater.sys.stdin, "isatty", return_value=True), \
+                        redirect_stdout(output), \
+                        patch.object(output, "isatty", return_value=True):
+                    self.assertEqual(updater.main([]), 0)
+                self.assertEqual(events, ["host", "identify", "device"] if connected else ["host"])
+                self.assertIn("Client and firmware ready; checking for a USB Proxmark.", output.getvalue())
+                if connected:
+                    self.assertIn("USB Proxmark detected at usb", output.getvalue())
+                    self.assertNotIn("No USB", output.getvalue())
+                    self.assertNotIn("no device was flashed", output.getvalue())
+                else:
+                    self.assertIn("No USB Proxmark detected", output.getvalue())
+                    self.assertIn("no device was flashed", output.getvalue())
 
 
 class NetworkPolicy(unittest.TestCase):
