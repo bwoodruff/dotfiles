@@ -408,6 +408,8 @@ def bwm_needs_update(running, target):
 def prepare_bwm(target, current, keg, folder):
     destination = folder / "bwm-target.bin"
     shutil.copy2(target["path"], destination)
+    # The native uploader derives this companion filename from the renamed image.
+    destination.with_suffix(".sha512.txt").write_text(target["sha512"] + "  " + destination.name + "\n")
     if current.get("status_output"):
         (folder / "bwm-before-status.txt").write_text(current["status_output"])
     record = {"before_version": current["version"], "target_version": target["version"],
@@ -422,7 +424,9 @@ def prepare_bwm(target, current, keg, folder):
         except (OSError, Stop):
             continue
         if bwm_versions_match(current["version"], previous["version"]):
-            shutil.copy2(previous["path"], folder / "bwm-before.bin")
+            recovery = folder / "bwm-before.bin"
+            shutil.copy2(previous["path"], recovery)
+            recovery.with_suffix(".sha512.txt").write_text(previous["sha512"] + "  " + recovery.name + "\n")
             record["recovery_sha256"] = previous["sha256"]
             record["recovery_version"] = previous["version"]
             break
@@ -482,6 +486,11 @@ def update_bwm(client, wrapper, port, device, folder, manifest):
     image = folder / "bwm-target.bin"
     if digest(image) != record["target_sha256"]:
         raise Stop("The saved BWM update image changed; refusing to flash it.")
+    checksum = image.with_suffix(".sha512.txt")
+    if (not checksum.is_file()
+            or checksum.read_text().split() != [record["target_sha512"], image.name]
+            or hashlib.sha512(image.read_bytes()).hexdigest() != record["target_sha512"]):
+        raise Stop("The saved BWM SHA-512 companion file is missing or invalid; no BWM upload was started.")
     record["flash_started"] = True
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print("Updating BWM {} -> {}; keep top USB connected and BWM attached. "
@@ -495,6 +504,12 @@ def update_bwm(client, wrapper, port, device, folder, manifest):
         except Stop as exc:
             log = getattr(exc, "output", str(exc))  # Reset may drop the client; verify it.
     (folder / "bwm-update.txt").write_text(log)
+    if ("SHA-512 file not found or locked." in log
+            or re.search(r"Checking integrity[^\n]*\(\s*fail\s*\)", log)):
+        # Native integrity checks precede every OTA request, so no reboot is expected.
+        record["flash_started"] = False
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        raise Stop("The native BWM integrity check failed before upload; review bwm-update.txt. No BWM firmware was written.")
     port, after = verify_bwm_restart(client, wrapper, device, record["target_version"], folder)
     if (record["design_capacity_before"] is not None and after["capacity"] is not None
             and record["design_capacity_before"] != after["capacity"]):

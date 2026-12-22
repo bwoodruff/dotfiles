@@ -661,6 +661,44 @@ class BwmGuards(unittest.TestCase):
                     record = updater.prepare_bwm(target, {"version": "V5", "soc": soc, "capacity": 500}, keg, keg)
                     self.assertEqual(record["battery_soc_before"], soc)
                     self.assertEqual(updater.digest(keg / "bwm-target.bin"), target["sha256"])
+                    self.assertEqual((keg / "bwm-target.sha512.txt").read_text().split(),
+                                     [hashlib.sha512((keg / "bwm-target.bin").read_bytes()).hexdigest(), "bwm-target.bin"])
+                    self.assertEqual((keg / "bwm-before.sha512.txt").read_text().split(),
+                                     [target["sha512"], "bwm-before.bin"])
+
+    def test_bwm_checksum_failures_stop_before_upload_or_restart_wait(self):
+        for failure in ("missing", "corrupt", "native"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                esp_image(folder)
+                target = updater.bwm_image(folder)
+                current = {"version": "V5", "soc": 83, "capacity": 500, "status_output": NEW_BWM}
+                record = updater.prepare_bwm(target, current, folder, folder)
+                manifest = {"bwm": record}
+                checksum = folder / "bwm-target.sha512.txt"
+                if failure == "missing":
+                    checksum.unlink()
+                elif failure == "corrupt":
+                    checksum.write_text("0" * 128 + "  bwm-target.bin\n")
+                calls = []
+                def command(client, port, text, **kwargs):
+                    calls.append(text)
+                    if text == "hw version":
+                        return VERSION
+                    self.assertEqual(failure, "native")
+                    self.assertTrue(text.startswith("pm5 bwm upgrade "))
+                    return "Checking integrity bwm-target.sha512.txt ( fail )\nSHA-512 file not found or locked."
+                with patch.object(updater, "require_idle"), \
+                        patch.object(updater, "command", side_effect=command), \
+                        patch.object(updater, "probe_bwm", return_value=current), \
+                        patch.object(updater, "uninterrupted_flash", return_value=nullcontext()), \
+                        patch.object(updater, "verify_bwm_restart") as restart:
+                    with self.assertRaisesRegex(updater.Stop, "SHA-512|integrity check"):
+                        updater.update_bwm("client", "pm3", "usb", updater.identify(VERSION), folder, manifest)
+                restart.assert_not_called()
+                self.assertFalse(record["flash_started"])
+                self.assertFalse(record["verified"])
+                self.assertEqual(len(calls), 2 if failure == "native" else 1)
 
     def test_reconnect_waits_for_module_and_checks_identity_before_status(self):
         device = updater.identify(VERSION)
@@ -1215,6 +1253,9 @@ class BwmTransactions(unittest.TestCase):
                 if text == "hw status":
                     return NEW_BWM if uploaded else OLD_BWM.replace("79 %", str(soc) + " %" if soc is not None else "unknown")
                 if text.startswith("pm5 bwm upgrade "):
+                    path = Path(json.loads(text.split(" -f ", 1)[1]))
+                    self.assertEqual(path.with_suffix(".sha512.txt").read_text().split(),
+                                     [hashlib.sha512(path.read_bytes()).hexdigest(), path.name])
                     uploaded = True
                     if disconnected:
                         error = updater.Stop("USB link dropped during reset")
