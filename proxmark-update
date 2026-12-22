@@ -33,6 +33,39 @@ class Stop(Exception):
     pass
 
 
+
+def output(text="", *, tone=None, stream=None):
+    stream = stream or sys.stdout
+    colors = {"title": "1;36", "success": "32", "error": "1;31"}
+    if (tone in colors and stream.isatty() and "NO_COLOR" not in os.environ
+            and os.environ.get("TERM") != "dumb"):
+        text = "\033[" + colors[tone] + "m" + text + "\033[0m"
+    print(text, file=stream, flush=True)
+
+
+def section(title):
+    output("\n" + title, tone="title")
+
+
+def detail(label, value):
+    output("  {:<14} {}".format(label, value))
+
+
+def progress(text):
+    output("  " + text)
+
+
+def success(text):
+    output("  OK  " + text, tone="success")
+
+
+def display_path(path):
+    try:
+        return "~/" + str(Path(path).relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
 def run(args, *, timeout=90, env=None, cwd=None, allow_status=(), live_log=None):
     try:
         if live_log is not None:
@@ -491,11 +524,12 @@ def update_bwm(client, wrapper, port, device, folder, manifest):
             or checksum.read_text().split() != [record["target_sha512"], image.name]
             or hashlib.sha512(image.read_bytes()).hexdigest() != record["target_sha512"]):
         raise Stop("The saved BWM SHA-512 companion file is missing or invalid; no BWM upload was started.")
+    section("BWM")
     record["flash_started"] = True
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print("Updating BWM {} -> {}; keep top USB connected and BWM attached. "
-          "Erase may take 20–40 seconds; upload retries can take several minutes…".format(
-              current["version"], record["target_version"]), flush=True)
+    progress("Updating {} -> {}; keep top USB connected and BWM attached.".format(
+        current["version"], record["target_version"]))
+    progress("Erase: 20–40 seconds. Upload retries may take several minutes.")
     # The native client handles the 75 s BEGIN wait, 20 ms pacing, full-upload
     # retries and lost finalize ACK. Do not kill it or add another retry/reset loop.
     with uninterrupted_flash():
@@ -510,13 +544,14 @@ def update_bwm(client, wrapper, port, device, folder, manifest):
         record["flash_started"] = False
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         raise Stop("The native BWM integrity check failed before upload; review bwm-update.txt. No BWM firmware was written.")
+    progress("Waiting for the BWM to restart and report its new version…")
     port, after = verify_bwm_restart(client, wrapper, device, record["target_version"], folder)
     if (record["design_capacity_before"] is not None and after["capacity"] is not None
             and record["design_capacity_before"] != after["capacity"]):
         raise Stop("BWM version updated but the reported battery design capacity changed; review it.")
     record.update({"verified": True, "after_version": after["version"]})
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print("BWM firmware verified: {}.".format(after["version"]), flush=True)
+    success("BWM verified: {}.".format(after["version"]))
     return port
 
 
@@ -604,6 +639,7 @@ def update_bootloader(client, old_client, wrapper, port, device, folder, manifes
     record = {"target_image_sha256": digest(image), "flash_started": False, "verified": False}
     manifest["bootloader"] = record
     changed = any(before[offset:offset + len(data)] != data for offset, data in segments)
+    section("Bootloader")
     if changed:
         confirm("Update the {} bootloader alone, restart and verify before continuing? "
                 "Keep USB connected{}.".format(device["model"],
@@ -616,18 +652,19 @@ def update_bootloader(client, old_client, wrapper, port, device, folder, manifes
             raise Stop("The device changed before the bootloader update.")
         record["flash_started"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        print("Writing bootloader only; keep USB connected. Interrupts are disabled during flashing…", flush=True)
+        progress("Writing bootloader; keep USB connected. Interrupts are disabled during flashing.")
         with uninterrupted_flash():
             log = run([client, "--incognito", "--flush", "-p", port, "--flash",
                        "--unlock-bootloader", "--image", image], timeout=None,
                       live_log=folder / "bootloader-flash.txt")
         (folder / "bootloader-flash.txt").write_text(log)
+        progress("Waiting for USB reconnect, then verifying bootloader readback…")
         port, output = wait_for_main(old_client, wrapper, device,
                                      original_os=os_version((folder / "before-version.txt").read_text()))
         (folder / "after-bootloader-version.txt").write_text(output)
         read_flash(old_client, port, folder / "bootloader-after.bin", device["bytes"])
     else:
-        print("The bootloader already matches the selected image; keeping it.", flush=True)
+        progress("Image already matches; skipping the write.")
         shutil.copy2(folder / "main-before.bin", folder / "bootloader-after.bin")
     verify_readback(folder / "bootloader-after.bin", segments, device["bytes"])
     main_offset = 0x4000 if device["model"] == "PM5" else 0x2000
@@ -636,7 +673,7 @@ def update_bootloader(client, old_client, wrapper, port, device, folder, manifes
     record.update({"verified": True, "changed": changed,
                    "after_flash_sha256": digest(folder / "bootloader-after.bin")})
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print("Bootloader readback verified; original main firmware preserved.", flush=True)
+    success("Bootloader verified; main firmware unchanged.")
     return port
 
 
@@ -712,10 +749,11 @@ def update_fpga(client, wrapper, port, device, folder, manifest):
         if (digest(image) != record["target_sha256"]
                 or hashlib.sha512(image.read_bytes()).hexdigest() != record["target_sha512"]):
             raise Stop("The saved FPGA update image changed; refusing to flash it.")
+        section("FPGA")
         confirm("Update the PM5 FPGA flash? Keep top USB connected; the BWM can stay attached.")
         record["flash_started"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        print("Writing FPGA flash; keep USB connected. Interrupts are disabled during flashing…", flush=True)
+        progress("Writing FPGA; keep USB connected. Interrupts are disabled during flashing.")
         with uninterrupted_flash():
             output = command(client, port, "pm5 fpga upgrade -f " + json.dumps(str(image)),
                              timeout=None, live_log=folder / "fpga-update.txt")
@@ -734,14 +772,14 @@ def update_fpga(client, wrapper, port, device, folder, manifest):
         raise Stop("FPGA did not report the target usercode; update remains unverified.")
     record.update({"verified": True, "after_usercode": fpga_usercode(after)})
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print("FPGA verified: 0x{:08X}.".format(record["after_usercode"]), flush=True)
+    success("FPGA verified: 0x{:08X}.".format(record["after_usercode"]))
     return port
 
 
 def confirm(text):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise Stop("Run this manually in Terminal; use --check for a read-only check.")
-    if input(text + " [y/N] ").strip().lower() not in ("y", "yes"):
+    if input("\n" + text + " [y/N] ").strip().lower() not in ("y", "yes"):
         raise Stop("Stopped at your request.")
 
 
@@ -868,7 +906,7 @@ def recovery_backup(prefix, keg, backup_keg, root, device, before, port, compone
     """Reuse a content-identical local backup; retain previous attempt logs separately."""
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     old_client = backup_reader(backup_keg, before)
-    print("Reading and verifying processor flash before checking for an existing backup…", flush=True)
+    progress("Reading processor flash twice and checking for a matching backup…")
     with tempfile.TemporaryDirectory(prefix="proxmark-backup-") as temporary:
         memory, verify = Path(temporary) / "main-before.bin", Path(temporary) / "main-before-verify.bin"
         read_flash(old_client, port, memory, device["bytes"])
@@ -925,13 +963,12 @@ def recovery_backup(prefix, keg, backup_keg, root, device, before, port, compone
             manifest = {key: manifest[key] for key in keys if key in manifest}
             manifest.update(backup_client_keg=str(backup_keg), backup_components=components)
             (candidate / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            print("Reusing matching recovery backup: {}".format(candidate), flush=True)
+            progress("Reusing the matching recovery backup.")
             return candidate, manifest
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         folder = root / (stamp + "-" + device["model"] + "-manual-update")
         folder.mkdir(mode=0o700)
-        print("Recovery backup: {}".format(folder), flush=True)
-        print("Backing up the client and runtime libraries…", flush=True)
+        progress("Saving the recovery backup, client and runtime libraries…")
         manifest = (snapshot(prefix, keg, folder, device, before, (backup_keg,))
                     if backup_keg != keg else snapshot(prefix, keg, folder, device, before))
         manifest.update(backup_client_keg=str(backup_keg), main_before_sha256=checksum,
@@ -996,7 +1033,7 @@ def rotate_backups(folder, device):
                     raise Stop("Retained FPGA image failed its checksum: {}".format(artifact))
     for older in previous[1:]:
         shutil.rmtree(older)
-        print("Removed older update backup: {}".format(older))
+        progress("Removed older backup: " + older.name)
 
 
 def recipe_path(path):
@@ -1097,7 +1134,7 @@ def firmware_image(brew, prefix, receipt, state, env, folder, *, bootloader=Fals
             raise Stop(label + " firmware checkout does not match the client revision.")
         if run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=source, env=env).strip():
             raise Stop("The fresh " + label + " firmware checkout is not clean.")
-        print("Building " + label + " firmware from the installed client's exact revision…", flush=True)
+        progress("Building " + label + (" bootloader and main firmware…" if bootloader else " main firmware…"))
         targets = ["bootrom", "fullimage"] if bootloader else ["fullimage"]
         options = (["PLATFORM=PM3GENERIC", "PLATFORM_EXTRAS=", "LED_ORDER=PM3EASY", "PLATFORM_SIZE=512"]
                    if platform == "PM3GENERIC" else ["PLATFORM=PM5", "PLATFORM_EXTRAS=BWM"])
@@ -1133,18 +1170,18 @@ def update_available(args, brew, receipt, env):
     except Stop as exc:
         if not network_unavailable(exc):
             raise
-        print("Network unavailable: using the installed client and prepared firmware.", flush=True)
+        progress("Network unavailable; using the installed client and prepared firmware.")
         return False, None, True
     if len(remote) != 2 or remote[1] != "HEAD" or not re.fullmatch(r"[0-9a-f]{40}", remote[0]):
         raise Stop("Unable to identify the current upstream HEAD revision.")
     if not args.check:
         try:
-            print("Refreshing Homebrew's update information…", flush=True)
+            progress("Checking for client updates…")
             run([brew, "update"], timeout=600, env=env)
         except Stop as exc:
             if not network_unavailable(exc):
                 raise
-            print("Homebrew cannot reach the network: using the installed client and prepared firmware.", flush=True)
+            progress("Homebrew cannot reach the network; using the installed client and prepared firmware.")
             return False, None, True
     return receipt["source"].get("scm_revision") != remote[0] or receipt["source"]["spec"] != "head", remote[0], False
 
@@ -1191,7 +1228,7 @@ def prepare_firmware(brew, prefix, keg, state, env, *, offline=False):
         if destination.is_symlink() or not destination.is_dir():
             raise Stop("Prepared firmware must be a regular directory: " + str(destination))
         verify_prepared(destination, keg, receipt)
-        print("Matching firmware ready for RDV4, Easy and PM5: " + str(destination), flush=True)
+        # The caller reports readiness once, after preparation completes.
         return destination
     if offline:
         raise Stop("No complete prepared firmware exists for the installed client. Run this updater online once before travel.")
@@ -1235,7 +1272,7 @@ def prepare_firmware(brew, prefix, keg, state, env, *, offline=False):
             continue
     for older in sorted(previous, key=lambda path: path.stat().st_mtime, reverse=True)[2:]:
         shutil.rmtree(older)
-    print("Matching firmware prepared for RDV4, Easy and PM5: " + str(destination), flush=True)
+    success("Firmware built and validated for all three models.")
     return destination
 
 
@@ -1277,7 +1314,7 @@ def host_backup(prefix, keg, root, before):
                     and digest(archive) == record.get("archive_sha256")
                     and archive_matches_live(archive, prefix.resolve(), kegs)):
                 # This snapshot remains a valid recovery copy even if a later preparation fails.
-                print("Reusing matching client backup: " + str(folder), flush=True)
+                progress("Reusing the matching client backup.")
                 return folder, record
         except (OSError, ValueError, Stop, tarfile.TarError):
             continue
@@ -1286,11 +1323,19 @@ def host_backup(prefix, keg, root, before):
     return folder, snapshot(prefix, keg, folder, None, before)
 
 
-def fleet_summary(device=None):
-    print("RDV4/Blueshark, Easy and PM5/BWM firmware is prepared for this client.", flush=True)
+def fleet_summary(device=None, folder=None):
     if device:
-        print("Only the connected " + device["model"] + " was checked/updated. "
-              "Other devices may need a USB update before use; rerun this script with the device connected, including offline.", flush=True)
+        section("Complete")
+        detail("Device", device["model"])
+        success("All checked components verified.")
+        detail("Offline images", "RDV4/Blueshark, Easy 512 KB, PM5/BWM ready")
+        if folder:
+            detail("Backup / logs", display_path(folder))
+        progress("Other devices can be updated later by USB, including offline.")
+    else:
+        success("Client and offline firmware ready for all three models.")
+        if folder:
+            detail("Client backup", display_path(folder))
 
 
 def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg=None, *, selected=None):
@@ -1306,6 +1351,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
     if easy and receipt["source"]["spec"] != "head":
         raise Stop("Easy firmware builds require a Homebrew HEAD client; select that channel before updating.")
     state = Path.home() / "Applications/proxmark"
+    section(device["model"] + " components" if device else "Client & firmware")
     upgrade, revision, offline = selected if selected is not None else update_available(args, brew, receipt, env)
     reuse = cached_head(keg, revision, receipt["used_options"]) if upgrade and not args.check else None
     prepared = None
@@ -1313,28 +1359,28 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         cached = state / "firmware" / str(receipt["source"].get("scm_revision", "unknown"))
         if (cached / "manifest.json").is_file():
             verify_prepared(cached, keg, receipt)
-            print("Installed-client firmware is prepared for offline updates of all three models.")
+            detail("Offline images", "ready for all three models")
         else:
-            print("Offline firmware is not prepared yet; complete one normal run online before travel.")
+            detail("Offline images", "not prepared; run online before travel")
     elif offline:
         # Never create a recovery backup or start a flash without the complete offline bundle.
         prepared = prepare_firmware(brew, prefix, keg, state, env, offline=True)
     matches = device is None or (backup_keg == keg and matching_versions(before))
+    detail("Client", keg.name + (" -> latest HEAD" if upgrade else " (offline)" if offline else " (current)"))
     if device:
-        print("Connected: {}. Client: {}. Firmware: {}.".format(
-            device["model"], keg.name, "matches client" if matches else "needs synchronization"))
+        detail("Main firmware", "current" if matches and not upgrade else "update required")
     elif not args.check:
-        print("Preparing the client and all firmware before checking the USB device.", flush=True)
+        progress("Preparing all firmware before checking the USB device.")
     main_needed = device is not None and (upgrade or not matches)
     bootloader = device is not None and (bootloader or upgrade or backup_keg != keg or not matching_versions(before, "Bootrom"))
     if device:
-        print("Bootloader: {}.".format("update with selected client" if bootloader else "matches client"))
+        detail("Bootloader", "update required" if bootloader else "current")
     if pm5:
         bundled_fpga = fpga_image(keg)
         running_fpga = fpga_usercode(before)
         fpga_pending = bundled_fpga["usercode"] != running_fpga
-        print("FPGA: running 0x{:08X}; bundled 0x{:08X} ({}).".format(running_fpga,
-            bundled_fpga["usercode"], "update needed" if fpga_pending else "matches"))
+        detail("FPGA", "0x{:08X}{}".format(running_fpga,
+            " -> 0x{:08X}".format(bundled_fpga["usercode"]) if fpga_pending else " (current)"))
     else:
         fpga_pending = False
     current_bwm = probe_bwm(backup_keg / "bin" / "proxmark3", port) if pm5 else None
@@ -1342,16 +1388,14 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
     if current_bwm:
         bundled = bwm_image(keg)
         bwm_pending = bwm_needs_update(current_bwm["version"], bundled["version"])
-        print("BWM: running {}; installed client bundles {} ({}).".format(
-            current_bwm["version"], bundled["version"],
-            "update available" if bwm_pending else "keep installed module firmware"))
+        detail("BWM", current_bwm["version"] + (" -> " + bundled["version"] if bwm_pending else " (keeping installed version)"))
         if upgrade:
-            print("The BWM target will be checked again against the updated client's bundled image.")
+            progress("BWM target will be rechecked after the client update.")
     elif pm5:
-        print("No responsive BWM detected; no module firmware will be written.")
+        detail("BWM", "not detected; skipped")
     if not upgrade and not main_needed and not bwm_pending and not bootloader and not fpga_pending:
         if args.check:
-            print("All checked components match the installed client; normal runs also prepare all three models.")
+            success("All checked components match the installed client.")
             return
         protect_backup_runtime(prefix, state / "backups")
         if prepared is None:
@@ -1359,18 +1403,22 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         run([brew, "pin", FORMULA], env=env)
         fleet_summary(device)
         return keg, offline
+    updates = []
+    if upgrade:
+        updates.append("client")
     if bootloader:
-        print("Plan: synchronize the {} bootloader first, restart and verify it.".format(device["model"]))
+        updates.append("bootloader")
     if main_needed:
-        print("Plan: {} the client and synchronize {} main firmware.".format(
-            "update" if upgrade else "keep", device["model"]))
-    if pm5:
-        print("Plan: synchronize PM5 FPGA and detected BWM with the selected client, skipping matching images. "
-              "The script will prompt for a power cycle only if needed to load the new FPGA image.")
-    print("Plan: prepare matching bootloader/main firmware for RDV4, Easy and PM5, plus PM5 FPGA/BWM images.")
+        updates.append("main firmware")
+    if fpga_pending:
+        updates.append("FPGA")
+    if bwm_pending:
+        updates.append("BWM")
+    detail("Update order", " -> ".join(updates))
     if args.check:
         return
     confirm("Back up this setup and proceed with the update?")
+    section("Backup")
     if device:
         folder, manifest = recovery_backup(prefix, keg, backup_keg, state / "backups", device, before, port,
                                            {"fpga": running_fpga, "bwm": current_bwm["version"] if current_bwm else None}
@@ -1384,12 +1432,12 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         if upgrade:
             run([brew, "unpin", FORMULA], env=env)
             if reuse:
-                print("Using the already installed Homebrew client: {}.".format(reuse.name), flush=True)
+                progress("Activating cached client " + reuse.name + "…")
                 host_changed = True
                 link_client(brew, reuse, env)
             else:
                 with python315_recipe(brew, env, folder / "proxmark3.rb"):
-                    print("Updating the Homebrew client…", flush=True)
+                    progress("Updating the Homebrew client…")
                     host_changed = True
                     install = ([brew, "upgrade", "--fetch-HEAD", "--no-ask", FORMULA] if receipt["source"]["spec"] == "head" else
                                [brew, "install", "--HEAD", "--fetch-HEAD", "--with-blueshark", "--no-ask", FORMULA])
@@ -1425,7 +1473,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         native_fpga = pm5 and main_needed
         if native_fpga and manifest.get("fpga"):
             manifest["fpga"]["update_method"] = "main-flash"
-            print("The main flasher will also update the FPGA; its usercode will be verified afterward.", flush=True)
+            progress("FPGA will be updated with main firmware, then verified.")
         if device and (main_needed or bootloader):
             image = folder / "fullimage.elf"
             shutil.copy2(prepared / device["model"] / "fullimage.elf", image)
@@ -1445,6 +1493,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
                                      boot_image, boot_segments)
         if device:
             if main_needed:
+                section("Main firmware" + (" & FPGA" if native_fpga and manifest.get("fpga") else ""))
                 if device["model"] == "PM5":
                     confirm("Keep the PM5 connected through the top USB-C port by the yellow button. "
                             "The BWM can stay attached. Ready to write the main firmware{}?".format(
@@ -1464,8 +1513,8 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
                 if native_fpga and manifest.get("fpga"):
                     manifest["fpga"]["flash_started"] = True
                 (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-                print("Writing main firmware{}; keep USB connected. Interrupts are disabled during flashing…".format(
-                    " and FPGA" if native_fpga and manifest.get("fpga") else ""), flush=True)
+                progress("Writing main firmware{}; keep USB connected. Interrupts are disabled during flashing.".format(
+                    " and FPGA" if native_fpga and manifest.get("fpga") else ""))
                 flash_args = [client, "--incognito", "--flush", "-p", port, "--flash", "--image", image]
                 if native_fpga and not manifest.get("fpga"):
                     flash_args.append("--no-fpga")
@@ -1490,6 +1539,8 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
                 reference = folder / ("bootloader-after.bin" if bootloader else "main-before.bin")
                 segments = [(0, reference.read_bytes())]
                 require_idle(port)
+            section("Verification")
+            progress("Checking versions and reading back processor flash…")
             after = device_version(client, port, easy=easy)
             if identify(after) != device or not matching_versions(after):
                 raise Stop("Post-update device identity or firmware version did not match.")
@@ -1508,7 +1559,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
                 raise Stop("Bootloader bytes changed unexpectedly; retain the recovery backup.")
             manifest["main_verified"] = True
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            print("Client and processor firmware verified. Backup: {}".format(folder))
+            success("Client and processor firmware verified.")
             if manifest.get("fpga"):
                 port = update_fpga(client, wrapper, port, device, folder, manifest)
             if manifest.get("bwm"):
@@ -1542,8 +1593,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         raise
     finally:
         run([brew, "pin", FORMULA], env=env)
-    print("All selected components verified. Backup: {}".format(folder), flush=True)
-    fleet_summary(device)
+    fleet_summary(device, folder)
     try:
         rotate_backups(folder, device)
     except (OSError, Stop) as exc:
@@ -1557,6 +1607,7 @@ def main(argv=None):
     parser.add_argument("--easy", action="store_true", help="confirm an Easy board and enable read-only migration from 2020 Iceman firmware")
     parser.add_argument("--bootloader", action="store_true", help="compatibility option; bootloaders are now checked by default")
     args = parser.parse_args(argv)
+    section("Proxmark updater" + (" — check only" if args.check else ""))
     os.umask(0o077)
     if sys.platform != "darwin":
         raise Stop("This updater supports macOS Homebrew installations.")
@@ -1578,7 +1629,7 @@ def main(argv=None):
             backup_keg, before, device = select_backup_client(keg, port, easy=args.easy)
         else:
             backup_keg, device = keg, None
-            print("No USB Proxmark detected; checking the installed client and prepared firmware only.", flush=True)
+            progress("No USB Proxmark detected; checking the client and prepared firmware only.")
             before = run([keg / "bin/proxmark3", "--incognito", "--version"])
         perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg)
     else:
@@ -1591,17 +1642,19 @@ def main(argv=None):
             # client catch up when the connected board already has newer firmware.
             before = run([keg / "bin/proxmark3", "--incognito", "--version"])
             active, offline = perform(args, brew, prefix, wrapper, None, keg, before, None, env)
-            print("Client and firmware ready; checking for a USB Proxmark.", flush=True)
+            progress("Checking for a USB Proxmark…")
             port = usb_port(wrapper)
             if port:
-                print("USB Proxmark detected at {}. Identifying model and firmware...".format(port), flush=True)
+                progress("USB Proxmark detected at {}. Identifying model and firmware…".format(port))
                 require_idle(port)
                 backup_keg, before, device = select_backup_client(active, port, easy=args.easy)
                 perform(args, brew, prefix, wrapper, port, active, before, device, env, backup_keg,
                         selected=(False, None, offline))
             else:
-                print("No USB Proxmark detected. Client and firmware are prepared; no device was flashed. "
-                      "Connect a device and rerun this script to update it, including offline.", flush=True)
+                section("Complete")
+                detail("USB device", "No USB Proxmark detected; no device was flashed.")
+                detail("Offline images", "RDV4/Blueshark, Easy 512 KB, PM5/BWM ready")
+                progress("Connect a device and rerun this script to update it, including offline.")
     return 0
 
 
@@ -1610,5 +1663,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (Stop, KeyboardInterrupt, ValueError, KeyError, OSError) as exc:
-        print("Stopped: {}".format(exc or "interrupted"), file=sys.stderr)
+        output("\nStopped: {}".format(exc or "interrupted"), tone="error", stream=sys.stderr)
         sys.exit(1)

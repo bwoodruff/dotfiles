@@ -312,7 +312,7 @@ class FleetPreparation(unittest.TestCase):
                         patch.object(output, "isatty", return_value=True):
                     self.assertEqual(updater.main([]), 0)
                 self.assertEqual(events, ["host", "identify", "device"] if connected else ["host"])
-                self.assertIn("Client and firmware ready; checking for a USB Proxmark.", output.getvalue())
+                self.assertIn("Checking for a USB Proxmark…", output.getvalue())
                 if connected:
                     self.assertIn("USB Proxmark detected at usb", output.getvalue())
                     self.assertNotIn("No USB", output.getvalue())
