@@ -243,7 +243,6 @@ EASY_OLD = RDV4_OLD.replace("Device.................... RDV4", "Device..........
 EASY_NEW = RDV4_NEW.replace("Device.................... RDV4", "Device.................... GENERIC").replace(
     "Firmware.................. RDV4", "Firmware.................. PM3 GENERIC").replace(
     "  FPC USART for BT add-on... present\n", "")
-LOCATION = "0x01100000"
 LEGACY_TEXT = " [ ARM ]\n  bootrom: RRG/Iceman/master/v4.9237 2020-09-24\n  os: RRG/Iceman/master/v4.9237 2020-09-24 abcdef123\n"
 
 
@@ -253,46 +252,32 @@ def legacy_version_payload(text=LEGACY_TEXT, chip=0x270B0A40):
 
 
 class EasyCompatibility(unittest.TestCase):
-    def test_generic_easy_uses_usb_connection_identity_and_measured_memory(self):
-        output = EASY_OLD + "Updater USB location: " + LOCATION
-        self.assertEqual(updater.identify(output), {"model":"EASY", "bytes":512*1024, "id":"USB:0X01100000"})
-        for invalid in [EASY_OLD, output.replace("512K", "256K"), output.replace("512K", "1024K")]:
+    def test_generic_easy_requires_measured_memory_but_no_usb_location_or_uid(self):
+        self.assertEqual(updater.identify(EASY_OLD), {"model": "EASY", "bytes": 512 * 1024, "id": None})
+        for invalid in [EASY_OLD.replace("512K", "256K"), EASY_OLD.replace("512K", "1024K"),
+                        EASY_OLD.replace("Embedded flash memory 512K bytes", "unknown memory")]:
             with self.subTest(invalid=invalid), self.assertRaises(updater.Stop):
                 updater.identify(invalid)
 
     def test_easy_mode_rejects_confirmed_rdv4_or_pm5(self):
         for output in [RDV4_OLD, VERSION]:
-            with self.subTest(output=output), patch.object(updater, "command", return_value=output), \
-                    patch.object(updater, "usb_location") as location:
+            with self.subTest(output=output), patch.object(updater, "command", return_value=output):
                 with self.assertRaises(updater.Stop):
                     updater.device_version(Path("client"), "usb", easy=True)
-                location.assert_not_called()
 
-    def test_native_generic_never_probes_external_flash_or_bwm(self):
+    def test_native_generic_never_probes_usb_location_external_flash_or_bwm(self):
         with patch.object(updater, "command", return_value=EASY_OLD) as command, \
-                patch.object(updater, "usb_location", return_value=LOCATION):
+                patch.object(updater, "run", side_effect=AssertionError("Unexpected system probe")):
             output = updater.device_version(Path("client"), "usb")
-        self.assertEqual(command.call_count, 1)
+        command.assert_called_once_with(Path("client"), "usb", "hw version")
         self.assertEqual(updater.identify(output)["model"], "EASY")
-
-    def test_usb_location_uses_closest_device_not_its_parent_hub(self):
-        node={"idVendor":1,"locationID":0x01000000,"IORegistryEntryChildren":[
-            {"idVendor":2,"locationID":0x01100000,"IORegistryEntryChildren":[
-                {"IOCalloutDevice":"/dev/cu.usbmodemOLD","IODialinDevice":"/dev/tty.usbmodemOLD"}]}]}
-        with patch.object(updater, "run", return_value=updater.plistlib.dumps([node]).decode()):
-            self.assertEqual(updater.usb_location("/dev/cu.usbmodemOLD"), LOCATION)
-        for nodes in ([], [node, {"idVendor":3,"locationID":0x01200000,
-                        "IORegistryEntryChildren":[{"IOCalloutDevice":"/dev/cu.usbmodemOLD"}]}]):
-            with patch.object(updater, "run", return_value=updater.plistlib.dumps(nodes).decode()):
-                with self.assertRaises(updater.Stop):updater.usb_location("/dev/cu.usbmodemOLD")
 
     def test_legacy_path_requires_explicit_easy_mode_and_no_native_match(self):
         with tempfile.TemporaryDirectory() as directory:
             keg=Path(directory)/"HEAD-current"
             (keg/"bin").mkdir(parents=True);(keg/"bin/proxmark3").touch()
             reader=updater.LegacyEasyClient(keg/"bin/proxmark3")
-            with patch.object(updater, "legacy_easy_link", return_value=nullcontext(lambda *args:legacy_version_payload())), \
-                    patch.object(updater, "usb_location", return_value=LOCATION):
+            with patch.object(updater, "legacy_easy_link", return_value=nullcontext(lambda *args:legacy_version_payload())):
                 legacy=reader.version("usb")
             with patch.object(updater, "command", side_effect=updater.Stop("Capabilities structure version mismatch")), \
                     patch.object(updater.LegacyEasyClient, "version", return_value=legacy) as version:
@@ -307,7 +292,7 @@ class EasyCompatibility(unittest.TestCase):
 class LegacyEasyReads(unittest.TestCase):
     def test_version_validates_processor_and_detects_changed_os(self):
         reader=updater.LegacyEasyClient(Path("client"))
-        with patch.object(updater,"usb_location",return_value=LOCATION):
+        with patch.object(updater, "run", side_effect=AssertionError("Unexpected system probe")):
             with patch.object(updater,"legacy_easy_link",return_value=nullcontext(lambda *args:legacy_version_payload())):
                 output=reader.version("usb")
                 self.assertEqual(updater.identify(output)["bytes"],512*1024)
@@ -326,7 +311,6 @@ class LegacyEasyReads(unittest.TestCase):
             return b"\x01\0"+format(address,"x").encode()+b": 00 01 02 03 04 05 06 07"
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(updater,"legacy_easy_link",return_value=nullcontext(exchange)), \
-                patch.object(updater,"usb_location",return_value=LOCATION), \
                 patch("sys.stdout",new=io.StringIO()):
             dump=Path(temporary)/"flash.bin"
             updater.read_flash(reader,"usb",dump,512*1024)
@@ -341,7 +325,6 @@ class LegacyEasyReads(unittest.TestCase):
                 return legacy_version_payload() if command==0x0107 else b"\x01\0"+block
             with tempfile.TemporaryDirectory() as temporary, \
                     patch.object(updater,"legacy_easy_link",return_value=nullcontext(exchange)), \
-                    patch.object(updater,"usb_location",return_value=LOCATION), \
                     patch("sys.stdout",new=io.StringIO()):
                 with self.assertRaises(updater.Stop):reader.dump("usb",Path(temporary)/"flash.bin",512*1024)
 
@@ -410,7 +393,7 @@ class LegacyEasyReads(unittest.TestCase):
 
 
 class EasyTransactions(unittest.TestCase):
-    def exercise(self, *, check=False, invalid_image=False, changed_socket=False,
+    def exercise(self, *, check=False, invalid_image=False, changed_port=False,
                  damage_main=False, wrong_target=False, legacy=True):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary).resolve()
@@ -480,13 +463,10 @@ class EasyTransactions(unittest.TestCase):
                 return RDV4_NEW if wrong_target else EASY_NEW
             stack.enter_context(patch.object(updater.Path, "home", return_value=root))
             stack.enter_context(patch.object(updater, "legacy_easy_link", return_value=nullcontext(exchange)))
-            location = stack.enter_context(patch.object(updater, "usb_location", return_value=LOCATION))
             modern_before = EASY_OLD.replace("[ Client ]\n  Iceman/master/v4.21611", "[ Client ]\n  Iceman/master/v4.23346")
             before = (updater.LegacyEasyClient(old / "bin/proxmark3").version("usb") if legacy else
-                      modern_before + "\nUpdater USB location: " + LOCATION)
+                      modern_before)
             device = updater.identify(before)
-            if changed_socket:
-                location.return_value = "0x02200000"
             stack.enter_context(patch.object(updater, "run", side_effect=run))
             stack.enter_context(patch.object(updater, "command", side_effect=command))
             stack.enter_context(patch.object(updater, "read_flash", side_effect=read_flash))
@@ -494,7 +474,7 @@ class EasyTransactions(unittest.TestCase):
             stack.enter_context(patch.object(updater, "python315_recipe", return_value=nullcontext()))
             confirm = stack.enter_context(patch.object(updater, "confirm"))
             stack.enter_context(patch.object(updater, "require_idle"))
-            stack.enter_context(patch.object(updater, "usb_port", return_value="usb"))
+            stack.enter_context(patch.object(updater, "usb_port", return_value="usb-reconnected" if changed_port else "usb"))
             stack.enter_context(patch.object(updater.time, "sleep"))
             stack.enter_context(patch.object(updater, "uninterrupted_flash", return_value=nullcontext()))
             rotate = stack.enter_context(patch.object(updater, "rotate_backups"))
@@ -522,9 +502,9 @@ class EasyTransactions(unittest.TestCase):
                 return
             folder = next((root / "Applications/proxmark/backups").iterdir())
             manifest = updater.read_json(folder / "manifest.json")
-            if invalid_image or changed_socket:
+            if invalid_image:
                 self.assertIsNotNone(error)
-                self.assertIn("boundary" if invalid_image else "device changed", str(error).lower())
+                self.assertIn("boundary", str(error).lower())
                 builder.assert_called_once()
                 self.assertEqual(writes, [])
             elif damage_main:
@@ -563,8 +543,8 @@ class EasyTransactions(unittest.TestCase):
     def test_invalid_image_stops_before_bootloader_write(self):
         self.exercise(invalid_image=True)
 
-    def test_changed_usb_socket_stops_before_bootloader_write(self):
-        self.exercise(changed_socket=True)
+    def test_reconnect_with_changed_usb_port_does_not_block_the_update(self):
+        self.exercise(changed_port=True)
 
     def test_changed_original_main_stops_before_main_write(self):
         self.exercise(damage_main=True)

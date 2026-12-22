@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-import plistlib
 from pathlib import Path
 import re
 import select
@@ -130,29 +129,6 @@ def command(client, port, text, timeout=90, live_log=None):
     return run(args, timeout=timeout, **({"live_log": live_log} if live_log is not None else {}))
 
 
-def usb_location(port):
-    """Bind an Easy without a hardware UID to its physical USB connection."""
-    output = run(["/usr/sbin/ioreg", "-a", "-r", "-c", "IOUSBHostDevice"])
-    try:
-        roots = plistlib.loads(output.encode())
-    except (ValueError, plistlib.InvalidFileException) as exc:
-        raise Stop("Unable to read the Easy's physical USB location.") from exc
-    locations = set()
-    aliases = {port, port.replace("/dev/cu.", "/dev/tty.")}
-    def visit(node, location=None):
-        if "idVendor" in node and "locationID" in node:
-            location = node["locationID"]
-        if aliases & {node.get("IOCalloutDevice"), node.get("IODialinDevice")} and location:
-            locations.add(location)
-        for child in node.get("IORegistryEntryChildren", []):
-            visit(child, location)
-    for root in roots:
-        visit(root)
-    if len(locations) != 1:
-        raise Stop("Unable to bind the Easy to one physical USB connection.")
-    return "0x{:08X}".format(locations.pop())
-
-
 @contextmanager
 def legacy_easy_link(port):
     """Read-only NG transport for the September 2020 Iceman version/readmem commands."""
@@ -249,7 +225,7 @@ class LegacyEasyClient:
         self.os_version = os_line.group(1)
         return (text + "\nFirmware.................. PM3 GENERIC\n"
                 "Nonvolatile Program Memory Size: 512 KB\n"
-                "Updater legacy Easy reader: yes\nUpdater USB location: " + usb_location(port) + "\n")
+                "Updater legacy Easy reader: yes\n")
 
     def dump(self, port, destination, size):
         self.version(port)
@@ -285,18 +261,17 @@ def identify(output):
     if model in ("RDV4", "EASY"):
         if not memory:
             memory = re.search(r"Embedded flash memory\s+(\d+)K bytes", output)
-        unique = (re.search(r"Updater USB location:\s*(0x[0-9A-Fa-f]{8})", output) if model == "EASY" else
-                  re.search(r"Unique ID \(be\)\.+\s*(0x[0-9A-Fa-f]{16})\b", output))
+        unique = re.search(r"Unique ID \(be\)\.+\s*(0x[0-9A-Fa-f]{16})\b", output) if model == "RDV4" else None
     else:
         unique = re.search(r"Processor Unique ID:\s*(0x[0-9A-Fa-f]+)", output)
-    if not memory or not unique or int(unique.group(1), 16) in (0, 0xFFFFFFFFFFFFFFFF):
+    if not memory or (model != "EASY" and (not unique or int(unique.group(1), 16) in (0, 0xFFFFFFFFFFFFFFFF))):
         raise Stop("The client could not read this device's memory size and identity safely; no updates were made.")
     size = int(memory.group(1)) * 1024
     if model == "EASY" and size == 256 * 1024:
         raise Stop("This Easy has 256 KB: the full current firmware requires a reviewed reduced build; nothing was written.")
     if size != (1024 * 1024 if model == "PM5" else 512 * 1024):
         raise Stop("Unrecognized processor memory size; no updates were made.")
-    return {"model": model, "bytes": size, "id": ("USB:" if model == "EASY" else "") + unique.group(1).upper()}
+    return {"model": model, "bytes": size, "id": None if model == "EASY" else unique.group(1).upper()}
 
 
 def device_version(client, port, *, easy=False):
@@ -307,7 +282,7 @@ def device_version(client, port, *, easy=False):
     if easy or generic:
         if re.search(r"^\s*(?:Device\.+\s+RDV4|Firmware\.+\s+PM5)\s*$", output, re.MULTILINE):
             raise Stop("Easy mode cannot be used with a confirmed RDV4 or PM5.")
-        output += "\nUpdater confirmed Easy: yes\nUpdater USB location: " + usb_location(port) + "\n"
+        output += "\nUpdater confirmed Easy: yes\n"
     elif re.search(r"^\s*(?:Firmware|Device)\.+\s+RDV4\s*$", output, re.MULTILINE):
         output += "\n" + command(client, port, "hw status")
     return output
@@ -825,7 +800,7 @@ def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
         "their opt/link records together, then restore matching device firmware. The raw main\n"
         "flash includes the bootloader: do not pass main-before.bin to a fullimage flasher.\n"
         "Original full recovery backups are under ~/Applications/proxmark/backups.\n"
-        "Easy identity follows its USB socket, not a hardware unique ID: verify the physical board.\n"
+        "Easy boards have no unique identity check; keep the same board connected during the update.\n"
         "For a legacy Easy backup, the archived host client may not speak the old firmware protocol.\n"
         "Use the updater legacy reader or a matching historical client to inspect old firmware.\n"
         "PM5 external flash and factory EEPROM are outside this routine update.\n"
