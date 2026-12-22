@@ -8,8 +8,10 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import stat
@@ -18,7 +20,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 import time
+import tty
 
 FORMULA = "rfidresearchgroup/proxmark3/proxmark3"
 REPOSITORY = "https://github.com/RfidResearchGroup/proxmark3.git"
@@ -126,40 +130,200 @@ def command(client, port, text, timeout=90, live_log=None):
     return run(args, timeout=timeout, **({"live_log": live_log} if live_log is not None else {}))
 
 
+def usb_location(port):
+    """Bind an Easy without a hardware UID to its physical USB connection."""
+    output = run(["/usr/sbin/ioreg", "-a", "-r", "-c", "IOUSBHostDevice"])
+    try:
+        roots = plistlib.loads(output.encode())
+    except (ValueError, plistlib.InvalidFileException) as exc:
+        raise Stop("Unable to read the Easy's physical USB location.") from exc
+    locations = set()
+    aliases = {port, port.replace("/dev/cu.", "/dev/tty.")}
+    def visit(node, location=None):
+        if "idVendor" in node and "locationID" in node:
+            location = node["locationID"]
+        if aliases & {node.get("IOCalloutDevice"), node.get("IODialinDevice")} and location:
+            locations.add(location)
+        for child in node.get("IORegistryEntryChildren", []):
+            visit(child, location)
+    for root in roots:
+        visit(root)
+    if len(locations) != 1:
+        raise Stop("Unable to bind the Easy to one physical USB connection.")
+    return "0x{:08X}".format(locations.pop())
+
+
+@contextmanager
+def legacy_easy_link(port):
+    """Read-only NG transport for the September 2020 Iceman version/readmem commands."""
+    # Protocol checked against appmain.c and pm3_cmd.h at upstream commit 42eb98cdda13.
+    require_idle(port)
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    original = None
+    try:
+        original = termios.tcgetattr(fd)
+        tty.setraw(fd, termios.TCSANOW)
+        attributes = termios.tcgetattr(fd)
+        attributes[2] |= termios.CLOCAL | termios.CREAD
+        attributes[4] = attributes[5] = termios.B115200
+        termios.tcsetattr(fd, termios.TCSANOW, attributes)
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        def receive(size, deadline):
+            data = bytearray()
+            while len(data) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                    raise Stop("The legacy Easy stopped responding.")
+                try:
+                    block = os.read(fd, size - len(data))
+                except BlockingIOError:
+                    continue
+                if not block:
+                    raise Stop("The legacy Easy disconnected.")
+                data.extend(block)
+            return bytes(data)
+        def exchange(command_id, payload=b""):
+            if command_id not in (0x0107, 0x0106):
+                raise Stop("The legacy Easy reader permits only version and memory reads.")
+            if command_id == 0x0107 and payload:
+                raise Stop("The legacy version request must have no payload.")
+            if command_id == 0x0106:
+                if len(payload) != 4:
+                    raise Stop("Invalid legacy flash-read address.")
+                address = struct.unpack("<I", payload)[0]
+                if not 0x00100000 <= address <= 0x0017FFF8 or address % 8:
+                    raise Stop("The legacy reader only permits aligned reads inside processor flash.")
+            packet = struct.pack("<IHH", 0x61334D50, 0x8000 | len(payload), command_id)
+            packet += payload + struct.pack("<H", 0x3361)
+            if os.write(fd, packet) != len(packet):
+                raise Stop("Incomplete legacy Easy request.")
+            deadline = time.monotonic() + 3
+            for _ in range(32):
+                magic, flags, status, response = struct.unpack("<IHhH", receive(10, deadline))
+                length = flags & 0x7FFF
+                if magic != 0x62334D50 or not flags & 0x8000 or length > 512:
+                    raise Stop("Unsupported legacy USB frame.")
+                data = receive(length, deadline)
+                if receive(2, deadline) != struct.pack("<H", 0x3362):
+                    raise Stop("Unsupported legacy USB frame checksum.")
+                if response == (0x0100 if command_id == 0x0106 else command_id):
+                    if status != 0:
+                        raise Stop("The legacy Easy refused the read request.")
+                    return data
+            raise Stop("No matching legacy Easy response.")
+        yield exchange
+    finally:
+        if original is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, original)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+class LegacyEasyClient:
+    """Use only old read-only commands until current generic firmware is running."""
+    def __init__(self, native):
+        self.native = native
+        self.os_version = None
+
+    def __str__(self):
+        return str(self.native)
+
+    def version(self, port):
+        with legacy_easy_link(port) as exchange:
+            payload = exchange(0x0107)
+        if len(payload) < 13:
+            raise Stop("Invalid legacy Easy version response.")
+        chip, used, length = struct.unpack_from("<III", payload)
+        if chip not in (0x270B0A40, 0x270B0A4E, 0x270B0A4F):
+            raise Stop("Legacy migration requires a confirmed AT91SAM7S512 Easy.")
+        if not 0 < length <= len(payload) - 12 or used > 512 * 1024:
+            raise Stop("Invalid legacy Easy memory/version information.")
+        text = ANSI.sub("", payload[12:12 + length].rstrip(b"\0").decode("ascii", errors="strict"))
+        os_line = re.search(r"^\s*os:\s*(.+)$", text, re.MULTILINE | re.IGNORECASE)
+        if not os_line or "iceman" not in os_line.group(1).lower():
+            raise Stop("Unrecognized legacy Easy firmware.")
+        if self.os_version is not None and os_line.group(1) != self.os_version:
+            raise Stop("The legacy Easy's OS changed before its planned main-firmware update.")
+        self.os_version = os_line.group(1)
+        return (text + "\nFirmware.................. PM3 GENERIC\n"
+                "Nonvolatile Program Memory Size: 512 KB\n"
+                "Updater legacy Easy reader: yes\nUpdater USB location: " + usb_location(port) + "\n")
+
+    def dump(self, port, destination, size):
+        self.version(port)
+        if size != 512 * 1024:
+            raise Stop("Unexpected legacy Easy flash size.")
+        print("Reading legacy Easy flash in 8-byte blocks; this can take several minutes…", flush=True)
+        with legacy_easy_link(port) as exchange, destination.open("wb") as output:
+            for offset in range(0, size, 8):
+                address = 0x00100000 + offset
+                payload = exchange(0x0106, struct.pack("<I", address))
+                text = payload[2:].decode("ascii", errors="strict")
+                match = re.fullmatch(r"\s*([0-9a-fA-F]+):((?:\s+[0-9a-fA-F]{2}){8})\s*", text)
+                if not match or int(match.group(1), 16) != address:
+                    raise Stop("Legacy Easy flash read returned an unexpected address/data block.")
+                output.write(bytes.fromhex(match.group(2)))
+                if (offset + 8) % (32 * 1024) == 0:
+                    print("  Legacy flash: {} / 512 KB".format((offset + 8) // 1024), flush=True)
+
+
 def identify(output):
-    models = set(re.findall(r"^\s*(?:Firmware|Device)\.+\s+(\S+)\s*$",
-                            output, re.MULTILINE))
-    if len(models) != 1 or not models <= {"PM5", "RDV4"}:
+    devices = set(re.findall(r"^\s*Device\.+\s+(\S+)\s*$", output, re.MULTILINE))
+    firmwares = set(re.findall(r"^\s*Firmware\.+\s+(.*?)\s*$", output, re.MULTILINE))
+    easy = "Updater confirmed Easy: yes" in output
+    if "PM3 GENERIC" in firmwares or "GENERIC" in devices or firmwares == {"GENERIC"} or easy:
+        if "PM5" in firmwares or "RDV4" in devices:
+            raise Stop("The connected hardware is not an Easy.")
+        model = "EASY"
+    elif len(devices | firmwares) == 1 and devices | firmwares <= {"PM5", "RDV4"}:
+        model = (devices | firmwares).pop()
+    else:
         raise Stop("The client could not identify a supported device safely; no updates were made.")
-    model = models.pop()
-    memory = re.search(r"Nonvolatile Program Memory Size:\s*(\d+)\s*KB", output)
-    if model == "RDV4":
-        # AT91 hw version uses a different memory label and has no processor UID.
-        # Its factory-programmed external-flash ID is stable across firmware updates.
+    memory = re.search(r"Nonvolatile Program Memory Size:\s*(\d+)\s*K(?:B| bytes)", output)
+    if model in ("RDV4", "EASY"):
         if not memory:
             memory = re.search(r"Embedded flash memory\s+(\d+)K bytes", output)
-        unique = re.search(r"Unique ID \(be\)\.+\s*(0x[0-9A-Fa-f]{16})\b", output)
+        unique = (re.search(r"Updater USB location:\s*(0x[0-9A-Fa-f]{8})", output) if model == "EASY" else
+                  re.search(r"Unique ID \(be\)\.+\s*(0x[0-9A-Fa-f]{16})\b", output))
     else:
         unique = re.search(r"Processor Unique ID:\s*(0x[0-9A-Fa-f]+)", output)
     if not memory or not unique or int(unique.group(1), 16) in (0, 0xFFFFFFFFFFFFFFFF):
-        raise Stop("The client could not read this device's memory size and unique identity safely; "
-                   "no updates were made.")
+        raise Stop("The client could not read this device's memory size and identity safely; no updates were made.")
     size = int(memory.group(1)) * 1024
-    if (model == "PM5" and size != 1024 * 1024) or (model == "RDV4" and size != 512 * 1024):
+    if model == "EASY" and size == 256 * 1024:
+        raise Stop("This Easy has 256 KB: the full current firmware requires a reviewed reduced build; nothing was written.")
+    if size != (1024 * 1024 if model == "PM5" else 512 * 1024):
         raise Stop("Unrecognized processor memory size; no updates were made.")
-    return {"model": model, "bytes": size, "id": unique.group(1).upper()}
+    return {"model": model, "bytes": size, "id": ("USB:" if model == "EASY" else "") + unique.group(1).upper()}
 
 
-def device_version(client, port):
+def device_version(client, port, *, easy=False):
+    if isinstance(client, LegacyEasyClient):
+        return client.version(port)
     output = command(client, port, "hw version")
-    if re.search(r"^\s*(?:Firmware|Device)\.+\s+RDV4\s*$", output, re.MULTILINE):
+    generic = re.search(r"^\s*(?:Device|Firmware)\.+\s+(?:PM3 )?GENERIC\s*$", output, re.MULTILINE)
+    if easy or generic:
+        if re.search(r"^\s*(?:Device\.+\s+RDV4|Firmware\.+\s+PM5)\s*$", output, re.MULTILINE):
+            raise Stop("Easy mode cannot be used with a confirmed RDV4 or PM5.")
+        output += "\nUpdater confirmed Easy: yes\nUpdater USB location: " + usb_location(port) + "\n"
+    elif re.search(r"^\s*(?:Firmware|Device)\.+\s+RDV4\s*$", output, re.MULTILINE):
         output += "\n" + command(client, port, "hw status")
     return output
 
 
-def select_backup_client(keg, port):
+def backup_reader(keg, before):
+    reader = keg / "bin/proxmark3"
+    if "Updater legacy Easy reader: yes" in before:
+        reader = LegacyEasyClient(reader)
+        reader.os_version = re.search(r"^\s*os:\s*(.+)$", before, re.MULTILINE | re.IGNORECASE).group(1)
+    return reader
+
+
+def select_backup_client(keg, port, *, easy=False):
     try:
-        output = device_version(keg / "bin/proxmark3", port)
+        output = device_version(keg / "bin/proxmark3", port, easy=easy)
         return keg, output, identify(output)
     except Stop as exc:
         if "Capabilities structure version" not in str(exc):
@@ -168,7 +332,7 @@ def select_backup_client(keg, port):
         if candidate == keg or candidate.is_symlink() or not (candidate / "bin/proxmark3").is_file():
             continue
         try:
-            output = device_version(candidate / "bin/proxmark3", port)
+            output = device_version(candidate / "bin/proxmark3", port, easy=easy)
             device = identify(output)
             if not matching_versions(output):
                 continue
@@ -176,8 +340,12 @@ def select_backup_client(keg, port):
             continue
         print("Using retained matching client {} to identify and back up the old firmware.".format(candidate.name))
         return candidate, output, device
+    if easy:
+        print("Using read-only legacy Easy transport for identification and backup.", flush=True)
+        output = LegacyEasyClient(keg / "bin/proxmark3").version(port)
+        return keg, output, identify(output)
     raise Stop("No retained client matches this device's older protocol. "
-               "A matching client is needed to identify and back it up before updating.")
+               "For a 2020 Easy, retry with --easy to enable its read-only migration transport.")
 
 
 def matching_versions(output, component="OS"):
@@ -403,8 +571,11 @@ def verify_readback(path, segments, size):
 
 def read_flash(client, port, destination, size):
     # The client's filename parser accepts quoted paths; never interpolate shell input.
-    command(client, port, "hw readmem -a 0 -l {} -f {}".format(
-        size, json.dumps(str(destination.with_suffix("")))), timeout=180)
+    if isinstance(client, LegacyEasyClient):
+        client.dump(port, destination, size)
+    else:
+        command(client, port, "hw readmem -a 0 -l {} -f {}".format(
+            size, json.dumps(str(destination.with_suffix("")))), timeout=180)
     if not destination.exists() or destination.stat().st_size != size:
         raise Stop("Processor-flash backup was not saved at the expected length.")
 
@@ -415,7 +586,14 @@ def require_blueshark(output):
                    "retain the recovery backup for review.")
 
 
-def wait_for_main(client, wrapper, device):
+def os_version(output):
+    match = re.search(r"^\s*os(?:\.+|:)\s*(.+)$", output, re.MULTILINE | re.IGNORECASE)
+    if not match:
+        raise Stop("Unable to verify the running main-firmware version.")
+    return match.group(1)
+
+
+def wait_for_main(client, wrapper, device, *, original_os=None):
     for attempt in range(20):
         time.sleep(1)
         port = usb_port(wrapper)
@@ -423,10 +601,11 @@ def wait_for_main(client, wrapper, device):
             continue
         require_idle(port)
         try:
-            output = device_version(client, port)
+            output = device_version(client, port, easy=device["model"] == "EASY")
         except Stop:
             continue
-        if identify(output) != device or not matching_versions(output):
+        unchanged = os_version(output) == original_os if original_os is not None else matching_versions(output)
+        if identify(output) != device or not unchanged:
             raise Stop("Device identity or main firmware changed during the reconnect.")
         return port, output
     raise Stop("The device did not return to matching main firmware over USB.")
@@ -445,7 +624,7 @@ def update_bootloader(client, old_client, wrapper, port, device, folder, manifes
         if not port:
             raise Stop("Reconnect the same Proxmark by USB before updating its bootloader.")
         require_idle(port)
-        if identify(device_version(old_client, port)) != device:
+        if identify(device_version(old_client, port, easy=device["model"] == "EASY")) != device:
             raise Stop("The device changed before the bootloader update.")
         record["flash_started"] = True
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -455,7 +634,8 @@ def update_bootloader(client, old_client, wrapper, port, device, folder, manifes
                        "--unlock-bootloader", "--image", image], timeout=None,
                       live_log=folder / "bootloader-flash.txt")
         (folder / "bootloader-flash.txt").write_text(log)
-        port, output = wait_for_main(old_client, wrapper, device)
+        port, output = wait_for_main(old_client, wrapper, device,
+                                     original_os=os_version((folder / "before-version.txt").read_text()))
         (folder / "after-bootloader-version.txt").write_text(output)
         read_flash(old_client, port, folder / "bootloader-after.bin", device["bytes"])
     else:
@@ -633,7 +813,7 @@ def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (folder / "before-version.txt").write_text(output)
     shutil.copy2(keg / "INSTALL_RECEIPT.json", folder / "client-receipt.json")
-    recipe = Path(read_json(keg / "INSTALL_RECEIPT.json")["source"]["path"])
+    recipe = recipe_path(Path(read_json(keg / "INSTALL_RECEIPT.json")["source"]["path"]))
     shutil.copy2(recipe, folder / "proxmark3.rb")
     (folder / "RESTORE.txt").write_text(
         "This backup contains the client and its resolved runtime kegs, plus processor flash.\n"
@@ -645,6 +825,9 @@ def snapshot(prefix, keg, folder, device, output, extra_kegs=()):
         "their opt/link records together, then restore matching device firmware. The raw main\n"
         "flash includes the bootloader: do not pass main-before.bin to a fullimage flasher.\n"
         "Original full recovery backups are under ~/Applications/proxmark/backups.\n"
+        "Easy identity follows its USB socket, not a hardware unique ID: verify the physical board.\n"
+        "For a legacy Easy backup, the archived host client may not speak the old firmware protocol.\n"
+        "Use the updater legacy reader or a matching historical client to inspect old firmware.\n"
         "PM5 external flash and factory EEPROM are outside this routine update.\n"
         "FPGA updates save validated bundled target/recovery images when available, not a flash dump.\n"
         "BWM updates save bwm-target.bin and, when available, bwm-before.bin: verified\n"
@@ -692,7 +875,7 @@ def archive_matches_live(archive, prefix, kegs):
 def recovery_backup(prefix, keg, backup_keg, root, device, before, port, components):
     """Reuse a content-identical local backup; retain previous attempt logs separately."""
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    old_client = backup_keg / "bin/proxmark3"
+    old_client = backup_reader(backup_keg, before)
     print("Reading and verifying processor flash before checking for an existing backup…", flush=True)
     with tempfile.TemporaryDirectory(prefix="proxmark-backup-") as temporary:
         memory, verify = Path(temporary) / "main-before.bin", Path(temporary) / "main-before-verify.bin"
@@ -822,23 +1005,38 @@ def rotate_backups(folder, device):
         print("Removed older update backup: {}".format(older))
 
 
+def recipe_path(path):
+    if path.is_file():
+        return path
+    migrated = path.parent / "Formula" / path.name
+    if migrated.is_file():
+        return migrated
+    raise Stop("The recorded Homebrew recipe is missing: {}".format(path))
+
+
 @contextmanager
 def python315_recipe(brew, env, original_copy):
     tap = Path(run([brew, "--repository", "rfidresearchgroup/proxmark3"], env=env).strip())
-    recipe = tap / "proxmark3.rb"
-    if run(["git", "status", "--porcelain", "--", recipe.name], cwd=tap).strip():
+    recipe = recipe_path(tap / "proxmark3.rb")
+    if run(["git", "status", "--porcelain", "--", str(recipe.relative_to(tap))], cwd=tap).strip():
         raise Stop("The Proxmark Homebrew recipe has local changes; review them before updating.")
     original = recipe.read_bytes()
     original_copy.write_bytes(original)
     text = original.decode()
-    old = '  depends_on "python@3.14" => :build\n'
+    old = next((line for line in ('  depends_on "python@3.14" => :build\n', '  depends_on "python@3.14"\n')
+                if line in text), None)
     anchor = '      BREW_PREFIX=#{HOMEBREW_PREFIX}\n'
-    changed = old in text
+    changed = old is not None
     if changed:
-        if text.count(old) != 1 or text.count(anchor) != 1 or "PYTHON3_PKGCONFIG=" in text:
+        if text.count(old) != 1:
             raise Stop("The upstream Python recipe changed; review its Python 3.15 support first.")
-        text = text.replace(old, '  depends_on "python@3.15"\n').replace(
-            anchor, anchor + '      PYTHON3_PKGCONFIG=python-3.15\n')
+        text = text.replace(old, '  depends_on "python@3.15"\n')
+        if text.count("PYTHON3_PKGCONFIG=python-3.14") == 1:
+            text = text.replace("PYTHON3_PKGCONFIG=python-3.14", "PYTHON3_PKGCONFIG=python-3.15")
+        elif "PYTHON3_PKGCONFIG=" not in text and text.count(anchor) == 1:
+            text = text.replace(anchor, anchor + '      PYTHON3_PKGCONFIG=python-3.15\n')
+        else:
+            raise Stop("The upstream Python build flags changed; review them before updating.")
     elif 'depends_on "python@3.15"' not in text or "PYTHON3_PKGCONFIG=python-3.15" not in text:
         raise Stop("The upstream Python dependency changed; review it before updating.")
     replacement = text.encode()
@@ -877,9 +1075,12 @@ def cached_head(keg, revision, options):
     return None
 
 
-def firmware_image(brew, prefix, receipt, state, env, folder, *, bootloader=False):
+def firmware_image(brew, prefix, receipt, state, env, folder, *, bootloader=False, platform="PM5"):
+    if platform not in ("PM5", "PM3GENERIC"):
+        raise Stop("Unsupported source-build platform.")
+    label = "Easy" if platform == "PM3GENERIC" else "PM5"
     if receipt["source"]["spec"] != "head":
-        raise Stop("PM5 needs a supported HEAD client; review the selected channel before flashing.")
+        raise Stop(label + " source-built firmware needs a HEAD client; review the selected channel before flashing.")
     revision = receipt["source"].get("scm_revision", "")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise Stop("Homebrew did not record an exact client source revision.")
@@ -894,18 +1095,20 @@ def firmware_image(brew, prefix, receipt, state, env, folder, *, bootloader=Fals
             pass  # The cache is optional; fetch from the upstream repository instead.
         else:
             origin = str(cache)
-    with tempfile.TemporaryDirectory(prefix="pm5-", dir=builds) as work:
+    with tempfile.TemporaryDirectory(prefix=label.lower() + "-", dir=builds) as work:
         source = Path(work)
         run(["git", "clone", "--no-checkout", origin, source], timeout=600, env=env)
         run(["git", "checkout", "--detach", revision], cwd=source, env=env)
         if run(["git", "rev-parse", "HEAD"], cwd=source, env=env).strip() != revision:
-            raise Stop("PM5 firmware checkout does not match the client revision.")
+            raise Stop(label + " firmware checkout does not match the client revision.")
         if run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=source, env=env).strip():
-            raise Stop("The fresh PM5 firmware checkout is not clean.")
-        print("Building PM5 firmware from the installed client's exact revision…", flush=True)
+            raise Stop("The fresh " + label + " firmware checkout is not clean.")
+        print("Building " + label + " firmware from the installed client's exact revision…", flush=True)
         targets = ["bootrom", "fullimage"] if bootloader else ["fullimage"]
+        options = (["PLATFORM=PM3GENERIC", "PLATFORM_EXTRAS=", "LED_ORDER=PM3EASY", "PLATFORM_SIZE=512"]
+                   if platform == "PM3GENERIC" else ["PLATFORM=PM5", "PLATFORM_EXTRAS=BWM"])
         build = run(["make", "-j{}".format(min(os.cpu_count() or 2, 8)), *targets,
-                     "PLATFORM=PM5", "PLATFORM_EXTRAS=BWM", "BREW_PREFIX={}".format(prefix)],
+                     *options, "BREW_PREFIX={}".format(prefix)],
                     cwd=source, env=env, timeout=1800)
         (folder / "firmware-build.txt").write_text(build)
         destination = folder / "fullimage.elf"
@@ -918,12 +1121,15 @@ def firmware_image(brew, prefix, receipt, state, env, folder, *, bootloader=Fals
 def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg=None):
     backup_keg = backup_keg or keg
     pm5 = device["model"] == "PM5"
+    easy = device["model"] == "EASY"
     bootloader = getattr(args, "bootloader", False)
     receipt = read_json(keg / "INSTALL_RECEIPT.json")
-    if "--with-blueshark" not in receipt.get("used_options", []):
+    if not easy and "--with-blueshark" not in receipt.get("used_options", []):
         raise Stop("This client was not built with Blueshark support; review its installation first.")
-    if any(flag in receipt.get("used_options", []) for flag in ("--with-generic", "--with-small")):
+    if not easy and any(flag in receipt.get("used_options", []) for flag in ("--with-generic", "--with-small")):
         raise Stop("This updater requires the normal RDV4/Blueshark Homebrew build configuration.")
+    if easy and receipt["source"]["spec"] != "head":
+        raise Stop("Easy firmware builds require a Homebrew HEAD client; select that channel before updating.")
     if not args.check:
         print("Refreshing Homebrew's update information…", flush=True)
         run([brew, "update"], timeout=600, env=env)
@@ -938,7 +1144,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         if upgrade and not args.check:
             reuse = cached_head(keg, remote[0], receipt["used_options"])
     elif args.check:
-        recipe = Path(receipt["source"]["path"]).read_text()
+        recipe = recipe_path(Path(receipt["source"]["path"])).read_text()
         stable = re.search(r'/tags/v([0-9.]+)\.tar\.gz', recipe)
         revision = re.search(r'^\s*revision\s+(\d+)\s*$', recipe, re.MULTILINE)
         if not stable:
@@ -1003,7 +1209,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
     folder, manifest = recovery_backup(prefix, keg, backup_keg, state / "backups", device, before, port,
                                        {"fpga": running_fpga, "bwm": current_bwm["version"] if current_bwm else None}
                                        if pm5 else {})
-    old_client = backup_keg / "bin" / "proxmark3"
+    old_client = backup_reader(backup_keg, before)
     flash_started, host_changed = False, False
     try:
         if upgrade:
@@ -1046,11 +1252,16 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
         if native_fpga and manifest.get("fpga"):
             manifest["fpga"]["update_method"] = "main-flash"
             print("The main flasher will also update the FPGA; its usercode will be verified afterward.", flush=True)
-        if pm5 and (main_needed or bootloader):
-            image = firmware_image(brew, prefix, receipt, state, env, folder, bootloader=bootloader)
+        if (pm5 or easy) and (main_needed or bootloader):
+            if easy:
+                manifest["firmware_platform"] = "PM3GENERIC"
+                image = firmware_image(brew, prefix, receipt, state, env, folder,
+                                       bootloader=bootloader, platform="PM3GENERIC")
+            else:
+                image = firmware_image(brew, prefix, receipt, state, env, folder, bootloader=bootloader)
             load_segments(image, device)
         if main_needed:
-            if not pm5:
+            if not pm5 and not easy:
                 image = folder / "fullimage.elf"
                 shutil.copy2(active / "share" / "proxmark3" / "firmware" / "fullimage.elf", image)
             segments = load_segments(image, device)
@@ -1059,7 +1270,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         if bootloader:
             boot_image = folder / "bootrom.elf"
-            if not pm5:
+            if not pm5 and not easy:
                 shutil.copy2(active / "share/proxmark3/firmware/bootrom.elf", boot_image)
             boot_segments = load_segments(boot_image, device, bootloader=True)
             port = update_bootloader(client, old_client, wrapper, port, device, folder, manifest,
@@ -1070,13 +1281,13 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
                         "The BWM can stay attached. Ready to write the main firmware{}?".format(
                             " and FPGA" if native_fpga and manifest.get("fpga") else ""))
             else:
-                confirm("Keep this RDV4 connected by USB. Ready to write its main firmware?")
+                confirm("Keep this {} connected by USB. Ready to write its main firmware?".format(device["model"]))
             port = usb_port(wrapper)
             if not port:
                 raise Stop("Reconnect the same Proxmark by USB and run the updater again.")
             require_idle(port)
             # The old client still identifies the old firmware, even after Homebrew upgrades.
-            again = identify(device_version(old_client, port))
+            again = identify(device_version(old_client, port, easy=device["model"] == "EASY"))
             if again != device:
                 raise Stop("The connected device changed; refusing to flash.")
             flash_started = True
@@ -1107,11 +1318,13 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
             reference = folder / ("bootloader-after.bin" if bootloader else "main-before.bin")
             segments = [(0, reference.read_bytes())]
             require_idle(port)
-        after = device_version(client, port)
+        after = device_version(client, port, easy=easy)
         if identify(after) != device or not matching_versions(after):
             raise Stop("Post-update device identity or firmware version did not match.")
         if device["model"] == "RDV4":
             require_blueshark(after)
+        if easy and not re.search(r"^\s*Firmware\.+\s+(?:PM3 )?GENERIC\s*$", after, re.MULTILINE):
+            raise Stop("The Easy is not running the expected generic firmware.")
         if not matching_versions(after, "Bootrom"):
             raise Stop("Bootloader still does not match the selected client.")
         (folder / "after-version.txt").write_text(after)
@@ -1167,6 +1380,7 @@ def perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="identify the device and report updates without installing or flashing")
+    parser.add_argument("--easy", action="store_true", help="confirm an Easy board and enable read-only migration from 2020 Iceman firmware")
     parser.add_argument("--bootloader", action="store_true", help="compatibility option; bootloaders are now checked by default")
     args = parser.parse_args(argv)
     os.umask(0o077)
@@ -1187,7 +1401,7 @@ def main(argv=None):
         print("No USB Proxmark is connected. Nothing was updated.")
         return 0
     require_idle(port)
-    backup_keg, before, device = select_backup_client(keg, port)
+    backup_keg, before, device = select_backup_client(keg, port, easy=args.easy)
     if args.check:
         perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg)
     else:
@@ -1197,7 +1411,7 @@ def main(argv=None):
             if keg_link.resolve() != keg or usb_port(wrapper) != port:
                 raise Stop("The client or USB device changed during startup; run this again.")
             require_idle(port)
-            before = device_version(backup_keg / "bin" / "proxmark3", port)
+            before = device_version(backup_reader(backup_keg, before), port, easy=device["model"] == "EASY")
             if identify(before) != device:
                 raise Stop("The connected device changed during startup; run this again.")
             perform(args, brew, prefix, wrapper, port, keg, before, device, env, backup_keg)

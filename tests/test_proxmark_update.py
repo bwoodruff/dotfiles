@@ -237,6 +237,369 @@ class Rdv4Compatibility(unittest.TestCase):
                     rotate.assert_called_once()
 
 
+EASY_OLD = RDV4_OLD.replace("Device.................... RDV4", "Device.................... GENERIC").replace(
+    "Firmware.................. RDV4", "Firmware.................. PM3 GENERIC").replace(
+    "  FPC USART for BT add-on... present\n", "")
+EASY_NEW = RDV4_NEW.replace("Device.................... RDV4", "Device.................... GENERIC").replace(
+    "Firmware.................. RDV4", "Firmware.................. PM3 GENERIC").replace(
+    "  FPC USART for BT add-on... present\n", "")
+LOCATION = "0x01100000"
+LEGACY_TEXT = " [ ARM ]\n  bootrom: RRG/Iceman/master/v4.9237 2020-09-24\n  os: RRG/Iceman/master/v4.9237 2020-09-24 abcdef123\n"
+
+
+def legacy_version_payload(text=LEGACY_TEXT, chip=0x270B0A40):
+    data = text.encode() + b"\0"
+    return struct.pack("<III", chip, 180000, len(data)) + data
+
+
+class EasyCompatibility(unittest.TestCase):
+    def test_generic_easy_uses_usb_connection_identity_and_measured_memory(self):
+        output = EASY_OLD + "Updater USB location: " + LOCATION
+        self.assertEqual(updater.identify(output), {"model":"EASY", "bytes":512*1024, "id":"USB:0X01100000"})
+        for invalid in [EASY_OLD, output.replace("512K", "256K"), output.replace("512K", "1024K")]:
+            with self.subTest(invalid=invalid), self.assertRaises(updater.Stop):
+                updater.identify(invalid)
+
+    def test_easy_mode_rejects_confirmed_rdv4_or_pm5(self):
+        for output in [RDV4_OLD, VERSION]:
+            with self.subTest(output=output), patch.object(updater, "command", return_value=output), \
+                    patch.object(updater, "usb_location") as location:
+                with self.assertRaises(updater.Stop):
+                    updater.device_version(Path("client"), "usb", easy=True)
+                location.assert_not_called()
+
+    def test_native_generic_never_probes_external_flash_or_bwm(self):
+        with patch.object(updater, "command", return_value=EASY_OLD) as command, \
+                patch.object(updater, "usb_location", return_value=LOCATION):
+            output = updater.device_version(Path("client"), "usb")
+        self.assertEqual(command.call_count, 1)
+        self.assertEqual(updater.identify(output)["model"], "EASY")
+
+    def test_usb_location_uses_closest_device_not_its_parent_hub(self):
+        node={"idVendor":1,"locationID":0x01000000,"IORegistryEntryChildren":[
+            {"idVendor":2,"locationID":0x01100000,"IORegistryEntryChildren":[
+                {"IOCalloutDevice":"/dev/cu.usbmodemOLD","IODialinDevice":"/dev/tty.usbmodemOLD"}]}]}
+        with patch.object(updater, "run", return_value=updater.plistlib.dumps([node]).decode()):
+            self.assertEqual(updater.usb_location("/dev/cu.usbmodemOLD"), LOCATION)
+        for nodes in ([], [node, {"idVendor":3,"locationID":0x01200000,
+                        "IORegistryEntryChildren":[{"IOCalloutDevice":"/dev/cu.usbmodemOLD"}]}]):
+            with patch.object(updater, "run", return_value=updater.plistlib.dumps(nodes).decode()):
+                with self.assertRaises(updater.Stop):updater.usb_location("/dev/cu.usbmodemOLD")
+
+    def test_legacy_path_requires_explicit_easy_mode_and_no_native_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keg=Path(directory)/"HEAD-current"
+            (keg/"bin").mkdir(parents=True);(keg/"bin/proxmark3").touch()
+            reader=updater.LegacyEasyClient(keg/"bin/proxmark3")
+            with patch.object(updater, "legacy_easy_link", return_value=nullcontext(lambda *args:legacy_version_payload())), \
+                    patch.object(updater, "usb_location", return_value=LOCATION):
+                legacy=reader.version("usb")
+            with patch.object(updater, "command", side_effect=updater.Stop("Capabilities structure version mismatch")), \
+                    patch.object(updater.LegacyEasyClient, "version", return_value=legacy) as version:
+                with self.assertRaisesRegex(updater.Stop, "No retained client"):
+                    updater.select_backup_client(keg,"usb")
+                version.assert_not_called()
+                selected, output, device=updater.select_backup_client(keg,"usb",easy=True)
+                self.assertEqual(selected,keg);self.assertEqual(device["model"],"EASY")
+                self.assertIsInstance(updater.backup_reader(selected,output),updater.LegacyEasyClient)
+
+
+class LegacyEasyReads(unittest.TestCase):
+    def test_version_validates_processor_and_detects_changed_os(self):
+        reader=updater.LegacyEasyClient(Path("client"))
+        with patch.object(updater,"usb_location",return_value=LOCATION):
+            with patch.object(updater,"legacy_easy_link",return_value=nullcontext(lambda *args:legacy_version_payload())):
+                output=reader.version("usb")
+                self.assertEqual(updater.identify(output)["bytes"],512*1024)
+            for payload in [legacy_version_payload(chip=0x270B0943), legacy_version_payload("not an OS"),
+                            legacy_version_payload(LEGACY_TEXT.replace("v4.9237","v4.9999")),b"short"]:
+                with patch.object(updater,"legacy_easy_link",return_value=nullcontext(lambda *args:payload)):
+                    with self.assertRaises(updater.Stop):reader.version("usb")
+
+    def test_full_flash_uses_only_version_and_bounded_memory_reads(self):
+        reader=updater.LegacyEasyClient(Path("client"));requests=[]
+        def exchange(command,payload=b""):
+            if command==0x0107:return legacy_version_payload()
+            self.assertEqual(command,0x0106)
+            address=struct.unpack("<I",payload)[0];requests.append(address)
+            self.assertGreaterEqual(address,0x00100000);self.assertLess(address,0x00180000)
+            return b"\x01\0"+format(address,"x").encode()+b": 00 01 02 03 04 05 06 07"
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(updater,"legacy_easy_link",return_value=nullcontext(exchange)), \
+                patch.object(updater,"usb_location",return_value=LOCATION), \
+                patch("sys.stdout",new=io.StringIO()):
+            dump=Path(temporary)/"flash.bin"
+            updater.read_flash(reader,"usb",dump,512*1024)
+            self.assertEqual(dump.read_bytes(),bytes(range(8))*(512*1024//8))
+        self.assertEqual(len(requests),65536)
+        self.assertEqual(requests[-1],0x0017FFF8)
+
+    def test_wrong_address_or_short_data_stops_the_backup(self):
+        for block in [b"100008: 00 01 02 03 04 05 06 07",b"100000: 00 01"]:
+            reader=updater.LegacyEasyClient(Path("client"))
+            def exchange(command,payload=b""):
+                return legacy_version_payload() if command==0x0107 else b"\x01\0"+block
+            with tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(updater,"legacy_easy_link",return_value=nullcontext(exchange)), \
+                    patch.object(updater,"usb_location",return_value=LOCATION), \
+                    patch("sys.stdout",new=io.StringIO()):
+                with self.assertRaises(updater.Stop):reader.dump("usb",Path(temporary)/"flash.bin",512*1024)
+
+    def test_wire_format_fragmentation_and_command_allowlist(self):
+        payload=legacy_version_payload()
+        incoming=bytearray(struct.pack("<IHhH",0x62334D50,0x8000|len(payload),0,0x0107)+payload+b"b3")
+        writes=[]
+        def read(fd,length):
+            result=bytes(incoming[:min(length,3)]);del incoming[:len(result)];return result
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(updater,"require_idle"))
+            stack.enter_context(patch.object(updater.os,"open",return_value=999))
+            close=stack.enter_context(patch.object(updater.os,"close"))
+            stack.enter_context(patch.object(updater.os,"read",side_effect=read))
+            stack.enter_context(patch.object(updater.os,"write",side_effect=lambda fd,data:writes.append(data) or len(data)))
+            stack.enter_context(patch.object(updater.select,"select",return_value=([999],[],[])))
+            stack.enter_context(patch.object(updater.termios,"tcgetattr",return_value=[0,0,0,0,0,0,[]]))
+            restore=stack.enter_context(patch.object(updater.termios,"tcsetattr"))
+            stack.enter_context(patch.object(updater.termios,"tcflush"))
+            stack.enter_context(patch.object(updater.tty,"setraw"))
+            with updater.legacy_easy_link("usb") as exchange:
+                self.assertEqual(exchange(0x0107),payload)
+                with self.assertRaises(updater.Stop):exchange(0x0001)
+                for command, data in [(0x0107, b"payload"), (0x0106, b""),
+                                      (0x0106, struct.pack("<I", 0x00180000)),
+                                      (0x0106, struct.pack("<I", 0x00100001))]:
+                    with self.assertRaises(updater.Stop):exchange(command, data)
+        self.assertEqual(writes,[b"PM3a\0\x80\x07\x01a3"])
+        close.assert_called_once_with(999);self.assertEqual(restore.call_count,2)
+
+    def test_bad_frames_timeouts_and_disconnects_close_the_read_only_connection(self):
+        payload = legacy_version_payload()
+        good_header = struct.pack("<IHhH", 0x62334D50, 0x8000 | len(payload), 0, 0x0107)
+        cases = {
+            "magic": struct.pack("<IHhH", 0, 0x8000 | len(payload), 0, 0x0107),
+            "not NG": struct.pack("<IHhH", 0x62334D50, len(payload), 0, 0x0107),
+            "oversize": struct.pack("<IHhH", 0x62334D50, 0x8000 | 513, 0, 0x0107),
+            "checksum": good_header + payload + b"xx",
+            "status": struct.pack("<IHhH", 0x62334D50, 0x8000 | len(payload), -1, 0x0107) + payload + b"b3",
+            "disconnect": b"",
+            "timeout": b"",
+        }
+        for case, wire in cases.items():
+            with self.subTest(case=case), ExitStack() as stack:
+                incoming = bytearray(wire)
+                def read(fd, size):
+                    block = bytes(incoming[:size])
+                    del incoming[:len(block)]
+                    return block
+                stack.enter_context(patch.object(updater, "require_idle"))
+                stack.enter_context(patch.object(updater.os, "open", return_value=999))
+                close = stack.enter_context(patch.object(updater.os, "close"))
+                stack.enter_context(patch.object(updater.os, "read", side_effect=read))
+                write = stack.enter_context(patch.object(updater.os, "write", side_effect=lambda fd, data: len(data)))
+                stack.enter_context(patch.object(updater.select, "select", return_value=([] if case == "timeout" else [999], [], [])))
+                stack.enter_context(patch.object(updater.termios, "tcgetattr", return_value=[0, 0, 0, 0, 0, 0, []]))
+                restore = stack.enter_context(patch.object(updater.termios, "tcsetattr"))
+                stack.enter_context(patch.object(updater.termios, "tcflush"))
+                stack.enter_context(patch.object(updater.tty, "setraw"))
+                with self.assertRaises(updater.Stop):
+                    with updater.legacy_easy_link("usb") as exchange:
+                        exchange(0x0107)
+                close.assert_called_once_with(999)
+                self.assertEqual(restore.call_count, 2)
+                self.assertEqual(write.call_args.args[1], b"PM3a\0\x80\x07\x01a3")
+
+
+class EasyTransactions(unittest.TestCase):
+    def exercise(self, *, check=False, invalid_image=False, changed_socket=False,
+                 damage_main=False, wrong_target=False, legacy=True):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary).resolve()
+            prefix = root / "brew"
+            old = prefix / "Cellar/proxmark3/HEAD-old"
+            new = old.with_name("HEAD-new")
+            recipe = root / "proxmark3.rb"
+            recipe.write_text("recipe fixture")
+            for keg, revision in ((old, "1" * 40), (new, "2" * 40)):
+                (keg / "bin").mkdir(parents=True)
+                (keg / "bin/proxmark3").write_text("client fixture")
+                (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({
+                    "used_options": [], "runtime_dependencies": [],
+                    "source": {"spec": "head", "path": str(recipe), "scm_revision": revision}}))
+            active = prefix / "opt/proxmark3"
+            active.parent.mkdir(parents=True)
+            active.symlink_to(old)
+            memory = bytearray(b"\x11" * (512 * 1024))
+            events, writes = [], []
+            boot_written = main_written = False
+            def exchange(command_id, payload=b""):
+                self.assertEqual(command_id, 0x0107)
+                events.append("legacy version")
+                return legacy_version_payload()
+            def run(args, **kwargs):
+                nonlocal boot_written, main_written
+                if args[:2] == ["git", "ls-remote"]:
+                    return "2" * 40 + "\tHEAD\n"
+                if "upgrade" in args:
+                    events.append("client update")
+                    active.unlink()
+                    active.symlink_to(new)
+                if "--flash" in args:
+                    self.assertEqual(args[0], new / "bin/proxmark3")
+                    boot = "--unlock-bootloader" in args
+                    writes.append("boot" if boot else "main")
+                    events.append(writes[-1] + " write")
+                    image = Path(args[args.index("--image") + 1])
+                    for offset, data in updater.load_segments(image, device, bootloader=boot):
+                        memory[offset:offset + len(data)] = data
+                    if boot:
+                        boot_written = True
+                        if damage_main:
+                            memory[0x2000] ^= 1
+                    else:
+                        main_written = True
+                return ""
+            def build(brew, build_prefix, receipt, state, env, folder, **kwargs):
+                events.append("generic build")
+                self.assertEqual(receipt["source"]["scm_revision"], "2" * 40)
+                self.assertEqual(kwargs, {"bootloader": True, "platform": "PM3GENERIC"})
+                (folder / "bootrom.elf").write_bytes(elf(0x00100000, b"new bootloader"))
+                image = folder / "fullimage.elf"
+                image.write_bytes(elf(0x00100000 if invalid_image else 0x00102000))
+                return image
+            def read_flash(client, port, path, size):
+                events.append(path.name)
+                self.assertEqual(size, len(memory))
+                self.assertEqual(isinstance(client, updater.LegacyEasyClient), legacy and not main_written)
+                path.write_bytes(memory)
+            def command(client, port, text, **kwargs):
+                self.assertEqual(text, "hw version")
+                self.assertTrue(main_written or not legacy)
+                if not main_written:
+                    return modern_before
+                self.assertEqual(client, new / "bin/proxmark3")
+                return RDV4_NEW if wrong_target else EASY_NEW
+            stack.enter_context(patch.object(updater.Path, "home", return_value=root))
+            stack.enter_context(patch.object(updater, "legacy_easy_link", return_value=nullcontext(exchange)))
+            location = stack.enter_context(patch.object(updater, "usb_location", return_value=LOCATION))
+            modern_before = EASY_OLD.replace("[ Client ]\n  Iceman/master/v4.21611", "[ Client ]\n  Iceman/master/v4.23346")
+            before = (updater.LegacyEasyClient(old / "bin/proxmark3").version("usb") if legacy else
+                      modern_before + "\nUpdater USB location: " + LOCATION)
+            device = updater.identify(before)
+            if changed_socket:
+                location.return_value = "0x02200000"
+            stack.enter_context(patch.object(updater, "run", side_effect=run))
+            stack.enter_context(patch.object(updater, "command", side_effect=command))
+            stack.enter_context(patch.object(updater, "read_flash", side_effect=read_flash))
+            builder = stack.enter_context(patch.object(updater, "firmware_image", side_effect=build))
+            stack.enter_context(patch.object(updater, "python315_recipe", return_value=nullcontext()))
+            confirm = stack.enter_context(patch.object(updater, "confirm"))
+            stack.enter_context(patch.object(updater, "require_idle"))
+            stack.enter_context(patch.object(updater, "usb_port", return_value="usb"))
+            stack.enter_context(patch.object(updater.time, "sleep"))
+            stack.enter_context(patch.object(updater, "uninterrupted_flash", return_value=nullcontext()))
+            rotate = stack.enter_context(patch.object(updater, "rotate_backups"))
+            bwm = stack.enter_context(patch.object(updater, "probe_bwm"))
+            fpga = stack.enter_context(patch.object(updater, "fpga_image"))
+            blueshark = stack.enter_context(patch.object(updater, "require_blueshark"))
+            stack.enter_context(patch.object(updater, "link_client"))
+            stack.enter_context(patch.object(updater, "cached_head", return_value=None))
+            error = None
+            try:
+                updater.perform(SimpleNamespace(check=check), "brew", prefix, "pm3", "usb",
+                                old, before, device, {})
+            except updater.Stop as exc:
+                error = exc
+            bwm.assert_not_called()
+            fpga.assert_not_called()
+            blueshark.assert_not_called()
+            if check:
+                self.assertIsNone(error)
+                builder.assert_not_called()
+                confirm.assert_not_called()
+                self.assertEqual(writes, [])
+                self.assertFalse((root / "Applications").exists())
+                self.assertEqual(active.resolve(), old)
+                return
+            folder = next((root / "Applications/proxmark/backups").iterdir())
+            manifest = updater.read_json(folder / "manifest.json")
+            if invalid_image or changed_socket:
+                self.assertIsNotNone(error)
+                self.assertIn("boundary" if invalid_image else "device changed", str(error).lower())
+                builder.assert_called_once()
+                self.assertEqual(writes, [])
+            elif damage_main:
+                self.assertIn("Main firmware changed", str(error))
+                self.assertEqual(writes, ["boot"])
+            elif wrong_target:
+                self.assertIsNotNone(error)
+                self.assertEqual(writes, ["boot", "main"])
+            else:
+                self.assertIsNone(error)
+                self.assertTrue(manifest["verified"])
+                self.assertTrue(manifest["bootloader"]["verified"])
+                self.assertEqual(manifest["firmware_platform"], "PM3GENERIC")
+                self.assertEqual(writes, ["boot", "main"])
+                self.assertLess(events.index("main-before-verify.bin"), events.index("client update"))
+                self.assertLess(events.index("client update"), events.index("generic build"))
+                self.assertLess(events.index("generic build"), events.index("boot write"))
+                self.assertLess(events.index("boot write"), events.index("bootloader-after.bin"))
+                self.assertLess(events.index("bootloader-after.bin"), events.index("main write"))
+                if legacy:
+                    self.assertIn("legacy version", events[events.index("boot write") + 1:events.index("main write")])
+                rotate.assert_called_once()
+            if error:
+                self.assertFalse(manifest.get("verified", False))
+                rotate.assert_not_called()
+
+    def test_2020_migration_backs_up_then_updates_client_bootrom_and_main_in_order(self):
+        self.exercise()
+
+    def test_compatible_protocol_with_older_os_preserves_that_os_during_bootrom_update(self):
+        self.exercise(legacy=False)
+
+    def test_check_never_builds_backs_up_installs_or_flashes(self):
+        self.exercise(check=True)
+
+    def test_invalid_image_stops_before_bootloader_write(self):
+        self.exercise(invalid_image=True)
+
+    def test_changed_usb_socket_stops_before_bootloader_write(self):
+        self.exercise(changed_socket=True)
+
+    def test_changed_original_main_stops_before_main_write(self):
+        self.exercise(damage_main=True)
+
+    def test_non_generic_firmware_cannot_report_success(self):
+        self.exercise(wrong_target=True)
+
+
+class HomebrewRecipeCompatibility(unittest.TestCase):
+    def test_python315_override_handles_both_layouts_and_restores_recipe_on_failure(self):
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                recipe = root / ("Formula/proxmark3.rb" if migrated else "proxmark3.rb")
+                recipe.parent.mkdir(parents=True, exist_ok=True)
+                original = ('  depends_on "python@3.14"\n      PYTHON3_PKGCONFIG=python-3.14\n' if migrated else
+                            '  depends_on "python@3.14" => :build\n      BREW_PREFIX=#{HOMEBREW_PREFIX}\n')
+                recipe.write_text(original)
+                def run(args, **kwargs):
+                    if args[0] == "brew":
+                        return str(root)
+                    self.assertEqual(args[-1], str(recipe.relative_to(root)))
+                    return ""
+                with patch.object(updater, "run", side_effect=run):
+                    self.assertEqual(updater.recipe_path(root / "proxmark3.rb"), recipe)
+                    with self.assertRaisesRegex(RuntimeError, "build failed"):
+                        with updater.python315_recipe("brew", {}, root / "saved.rb"):
+                            self.assertIn('depends_on "python@3.15"', recipe.read_text())
+                            self.assertIn("PYTHON3_PKGCONFIG=python-3.15", recipe.read_text())
+                            self.assertNotIn("python-3.14", recipe.read_text())
+                            raise RuntimeError("build failed")
+                self.assertEqual(recipe.read_text(), original)
+                self.assertEqual((root / "saved.rb").read_text(), original)
+
+
 class BwmGuards(unittest.TestCase):
     def test_old_and_new_status_and_absence_are_distinguished(self):
         self.assertEqual(updater.parse_bwm_status(OLD_BWM),
@@ -362,7 +725,7 @@ class FirmwareGuards(unittest.TestCase):
 
 
 class FirmwareBuild(unittest.TestCase):
-    def test_fresh_checkout_builds_exact_revision_despite_old_partial_clone(self):
+    def exercise(self, platform):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             repo = root / "proxmark3--git"
@@ -391,14 +754,29 @@ class FirmwareBuild(unittest.TestCase):
             def local_run(args, **kwargs):
                 if args == ["brew", "--cache"]:
                     return str(root)
+                if args[0] == "make":
+                    if platform == "PM3GENERIC":
+                        for flag in ("PLATFORM=PM3GENERIC", "PLATFORM_EXTRAS=", "LED_ORDER=PM3EASY", "PLATFORM_SIZE=512"):
+                            self.assertIn(flag, args)
+                        self.assertNotIn("PLATFORM_EXTRAS=BWM", args)
+                    else:
+                        self.assertIn("PLATFORM=PM5", args)
+                        self.assertIn("PLATFORM_EXTRAS=BWM", args)
                 return real_run(args, **kwargs)
             receipt = {"source": {"spec": "head", "scm_revision": revision}}
             with patch.object(updater, "run", side_effect=local_run):
-                image = updater.firmware_image("brew", root, receipt, state, os.environ, folder, bootloader=True)
+                image = updater.firmware_image("brew", root, receipt, state, os.environ, folder,
+                                               bootloader=True, platform=platform)
             self.assertEqual(image.read_bytes(), b"first")
             self.assertEqual((folder / "bootrom.elf").read_bytes(), b"first-boot")
             self.assertEqual(list(builds.iterdir()), [stale])
             self.assertEqual(updater.run(["git", "status", "--porcelain"], cwd=stale), before)
+
+    def test_fresh_pm5_checkout_builds_exact_revision_despite_old_partial_clone(self):
+        self.exercise("PM5")
+
+    def test_easy_build_uses_generic_target_without_rdv4_or_bwm_extras(self):
+        self.exercise("PM3GENERIC")
 
 
 class BackupRotation(unittest.TestCase):
