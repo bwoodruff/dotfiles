@@ -108,6 +108,30 @@ RDV4_STATUS = """[#] Flash memory
 """
 
 
+def prepared_transaction(model, *, build=True):
+    """Isolate existing component transactions from all-model preparation tests."""
+    def prepare(brew, prefix, keg, state, env, **kwargs):
+        root = state / "test-prepared"
+        target = root / model
+        target.mkdir(parents=True, exist_ok=True)
+        if model == "RDV4":
+            for name in ("bootrom.elf", "fullimage.elf"):
+                updater.shutil.copy2(keg / "share/proxmark3/firmware" / name, target / name)
+        elif build:
+            receipt = updater.read_json(keg / "INSTALL_RECEIPT.json")
+            options = {"bootloader": True}
+            if model == "EASY":
+                options["platform"] = "PM3GENERIC"
+            image = updater.firmware_image(brew, prefix, receipt, state, env, target, **options)
+            if image != target / "fullimage.elf":
+                updater.shutil.copy2(image, target / "fullimage.elf")
+        else:
+            (target / "fullimage.elf").write_bytes(elf())
+            (target / "bootrom.elf").write_bytes(elf(0x08000000))
+        return root
+    return prepare
+
+
 class Rdv4Compatibility(unittest.TestCase):
     def test_real_at91_format_uses_stable_flash_identity_and_rejects_missing_or_invalid_id(self):
         expected = {"model": "RDV4", "bytes": 512 * 1024, "id": "0X1234567890ABCDEF"}
@@ -142,8 +166,10 @@ class Rdv4Compatibility(unittest.TestCase):
             self.assertEqual(call.call_count, 1)
             with patch.object(updater, "command", side_effect=lambda client, port, text:
                     command(client, port, text).replace("OS......... Iceman/master/v4.21611", "OS......... Iceman/master/v4.19552")):
-                with self.assertRaisesRegex(updater.Stop, "No retained client matches"):
-                    updater.select_backup_client(keg, "usb")
+                selected, output, device = updater.select_backup_client(keg, "usb")
+                self.assertEqual(selected, old)
+                self.assertFalse(updater.matching_versions(output))
+                self.assertEqual(device["model"], "RDV4")
 
     def test_retained_client_backup_then_installed_current_image_and_same_device_verification(self):
         for changed in [False, True]:
@@ -158,7 +184,7 @@ class Rdv4Compatibility(unittest.TestCase):
                     (path / "bin").mkdir(parents=True)
                     (path / "bin/proxmark3").write_text("client fixture")
                     (path / "INSTALL_RECEIPT.json").write_text(json.dumps({"used_options": ["--with-blueshark"],
-                        "source": {"spec": "stable", "path": str(recipe)}, "runtime_dependencies": []}))
+                        "source": {"spec": "head", "scm_revision": "a" * 40, "path": str(recipe)}, "runtime_dependencies": []}))
                 active = prefix / "opt/proxmark3"
                 active.parent.mkdir(parents=True)
                 active.symlink_to(keg)
@@ -174,6 +200,8 @@ class Rdv4Compatibility(unittest.TestCase):
                 def run(args, **kwargs):
                     nonlocal flashed, boot_written
                     calls.append([str(arg) for arg in args])
+                    if "ls-remote" in args:
+                        return "a" * 40 + "\tHEAD\n"
                     if "outdated" in args:
                         return '{"formulae":[],"casks":[]}'
                     if "--flash" in args:
@@ -196,6 +224,7 @@ class Rdv4Compatibility(unittest.TestCase):
                     if flashed:
                         memory[0x2000:0x2008] = b"firmware"
                     path.write_bytes(memory)
+                stack.enter_context(patch.object(updater, "prepare_firmware", side_effect=prepared_transaction("RDV4", build=True)))
                 stack.enter_context(patch.object(updater.Path, "home", return_value=root))
                 stack.enter_context(patch.object(updater, "run", side_effect=run))
                 stack.enter_context(patch.object(updater, "command", side_effect=command))
@@ -406,7 +435,7 @@ class EasyTransactions(unittest.TestCase):
                 (keg / "bin").mkdir(parents=True)
                 (keg / "bin/proxmark3").write_text("client fixture")
                 (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({
-                    "used_options": [], "runtime_dependencies": [],
+                    "used_options": ["--with-blueshark"], "runtime_dependencies": [],
                     "source": {"spec": "head", "path": str(recipe), "scm_revision": revision}}))
             active = prefix / "opt/proxmark3"
             active.parent.mkdir(parents=True)
@@ -461,6 +490,7 @@ class EasyTransactions(unittest.TestCase):
                     return modern_before
                 self.assertEqual(client, new / "bin/proxmark3")
                 return RDV4_NEW if wrong_target else EASY_NEW
+            stack.enter_context(patch.object(updater, "prepare_firmware", side_effect=prepared_transaction("EASY", build=True)))
             stack.enter_context(patch.object(updater.Path, "home", return_value=root))
             stack.enter_context(patch.object(updater, "legacy_easy_link", return_value=nullcontext(exchange)))
             modern_before = EASY_OLD.replace("[ Client ]\n  Iceman/master/v4.21611", "[ Client ]\n  Iceman/master/v4.23346")
@@ -1051,38 +1081,23 @@ class TransactionGuards(unittest.TestCase):
                 self.perform(False)
         run.assert_not_called()
 
-    def test_named_outdated_status_one_reaches_confirmation(self):
+    def test_stable_host_is_offered_a_head_upgrade_before_confirmation(self):
         self.receipt["source"]["spec"] = "stable"
-        def brew(args, **kwargs):
-            status, output = {
-                "update": (0, ""),
-                "outdated": (1, OUTDATED_REPORT),
-            }[args[1]]
-            return updater.subprocess.CompletedProcess(args, status, output)
-
         with patch.object(updater, "read_json", return_value=self.receipt), \
-                patch.object(updater.subprocess, "run", side_effect=brew), \
-                patch.object(updater, "confirm", side_effect=updater.Stop("declined")) as confirm, \
-                patch.object(updater, "snapshot") as snapshot:
+                patch.object(updater, "run", return_value="b" * 40 + "\tHEAD\n"), \
+                patch.object(updater, "cached_head", return_value=None), \
+                patch.object(updater, "confirm", side_effect=updater.Stop("declined")) as confirm:
             with self.assertRaisesRegex(updater.Stop, "declined"):
                 self.perform(False)
         confirm.assert_called_once()
-        snapshot.assert_not_called()
 
-    def test_failed_or_unexpected_outdated_report_stops_before_confirmation(self):
-        self.receipt["source"]["spec"] = "stable"
-        for status, report in [(1, "Error: tap unavailable"),
-                               (1, '{"formulae":[{"name":"other"}],"casks":[]}'),
-                               (2, OUTDATED_REPORT)]:
-            with self.subTest(status=status, report=report):
-                def brew(args, **kwargs):
-                    return updater.subprocess.CompletedProcess(
-                        args, status if args[1] == "outdated" else 0, report)
-                with patch.object(updater, "read_json", return_value=self.receipt), \
-                        patch.object(updater.subprocess, "run", side_effect=brew), \
-                        patch.object(updater, "confirm") as confirm:
-                    with self.assertRaises(updater.Stop):
-                        self.perform(False)
+    def test_invalid_remote_or_trust_failure_stops_before_confirmation(self):
+        for error in ["Error: source not trusted", "Error: authentication failed", "invalid remote output"]:
+            with self.subTest(error=error), patch.object(updater, "read_json", return_value=self.receipt), \
+                    patch.object(updater, "run", side_effect=updater.Stop(error)), \
+                    patch.object(updater, "confirm") as confirm:
+                with self.assertRaises(updater.Stop):
+                    self.perform(False)
                 confirm.assert_not_called()
 
     def transaction_failure(self, fail_during_flash, reuse=False):
@@ -1117,6 +1132,7 @@ class TransactionGuards(unittest.TestCase):
             (args[5] / "bootrom.elf").write_bytes(elf(0x08000000))
             return image
         with ExitStack() as stack:
+            stack.enter_context(patch.object(updater, "prepare_firmware", side_effect=prepared_transaction("PM5")))
             stack.enter_context(patch.object(updater.Path, "home", return_value=self.home))
             stack.enter_context(patch.object(updater, "read_json", side_effect=lambda path:
                 self.receipt if path.parent.resolve() == self.keg.resolve() else read_json(path) if reuse else next_receipt))
@@ -1225,6 +1241,7 @@ class BwmTransactions(unittest.TestCase):
                 (folder / "bootloader-after.bin").write_bytes((folder / "main-before.bin").read_bytes())
                 return args[3]
 
+            stack.enter_context(patch.object(updater, "prepare_firmware", side_effect=prepared_transaction("PM5", build=client_upgrade)))
             stack.enter_context(patch.object(updater.Path, "home", return_value=root))
             stack.enter_context(patch.object(updater, "run", side_effect=run))
             stack.enter_context(patch.object(updater, "command", side_effect=command))
@@ -1383,7 +1400,7 @@ class Rdv4BootloaderTransactions(unittest.TestCase):
                 (path / 'bin/proxmark3').write_text('client fixture')
                 (path / 'INSTALL_RECEIPT.json').write_text(json.dumps({
                     'used_options': ['--with-blueshark'], 'runtime_dependencies': [],
-                    'source': {'spec': 'stable', 'path': str(recipe)}}))
+                    'source': {'spec': 'head', 'scm_revision': 'a' * 40, 'path': str(recipe)}}))
             active = prefix / 'opt/proxmark3'
             active.parent.mkdir(parents=True)
             active.symlink_to(keg)
@@ -1400,6 +1417,8 @@ class Rdv4BootloaderTransactions(unittest.TestCase):
             main_written = False
             def run(args, **kwargs):
                 nonlocal main_written
+                if "ls-remote" in args:
+                    return "a" * 40 + "\tHEAD\n"
                 if 'outdated' in args:
                     return '{"formulae":[],"casks":[]}'
                 if '--flash' in args:
@@ -1431,6 +1450,7 @@ class Rdv4BootloaderTransactions(unittest.TestCase):
                 events.append(path.name)
                 self.assertEqual(size, len(memory))
                 path.write_bytes(memory)
+            stack.enter_context(patch.object(updater, "prepare_firmware", side_effect=prepared_transaction("RDV4", build=True)))
             stack.enter_context(patch.object(updater.Path, 'home', return_value=root))
             stack.enter_context(patch.object(updater, 'run', side_effect=run))
             stack.enter_context(patch.object(updater, 'command', side_effect=command))
@@ -1617,6 +1637,7 @@ class Pm5Components(unittest.TestCase):
                 if 'power cycle?' in text:
                     events.append('cycle')
                     if not wrong_fpga_after_cycle:state['fpga_code']=0x5678 if client_upgrade else 0x1234
+            stack.enter_context(patch.object(updater, "prepare_firmware", side_effect=prepared_transaction("PM5", build=boot_old or main_old or client_upgrade)))
             stack.enter_context(patch.object(updater.Path,'home',return_value=root))
             stack.enter_context(patch.object(updater,'run',side_effect=run))
             stack.enter_context(patch.object(updater,'command',side_effect=command))
